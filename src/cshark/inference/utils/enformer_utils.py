@@ -722,7 +722,7 @@ def compute_enformer_delta(model, wt_seq, alt_seq, num_tracks, device=None,
 
 
 def apply_enformer_delta_to_track(track, fold_change_1d, mode='multiplicative',
-                                  cap=10.0, track_is_log1p=True):
+                                  cap=10.0, track_is_log1p=True, out_cap=None):
     """Apply the Enformer-predicted delta to an experimental 1D track.
 
     Parameters
@@ -736,29 +736,41 @@ def apply_enformer_delta_to_track(track, fold_change_1d, mode='multiplicative',
         ``'multiplicative'`` — multiply track by fold_change.
         ``'additive'``       — add the raw delta to track.
     cap : float
-        Upper bound on fold-change to prevent extreme outliers.
+        Upper bound on fold-change to prevent extreme outliers.  Note this
+        bounds the *multiplier*, not the result: without ``out_cap`` a track
+        that is already at its ceiling can still be pushed ``cap`` times past
+        it, far outside the range the Hi-C model was trained on.
     track_is_log1p : bool
         If True, ``track`` is treated as log1p-transformed input-space signal,
         so perturbations are applied in linear space and converted back.
+    out_cap : float or None
+        Upper bound on the *result*, in linear space.  ``None`` (default) uses
+        this track's own WT maximum over the region, which keeps the perturbed
+        signal inside the value range the model has seen for that track (the
+        bigwigs are themselves clipped, e.g. the ``norm_10`` tracks at 10).
+        Pass a number to override, or ``np.inf`` for the old unbounded
+        behaviour.  Mirrors the ``cap`` of ``redistribute_by_allele_ratio``.
 
     Returns
     -------
     perturbed : np.ndarray, shape (L,)
     """
     track = track.copy()
+    # Ceiling for the perturbed signal, in linear space. Default: this track's own WT
+    # maximum here, so the result stays within the range the model was trained on.
+    track_lin_wt = np.expm1(track) if track_is_log1p else track
+    ceiling = float(np.nanmax(track_lin_wt)) if out_cap is None else out_cap
     if mode == 'multiplicative':
         fc = np.clip(fold_change_1d, 1.0 / cap, cap)
         if track_is_log1p:
-            track_lin = np.expm1(track)
-            track = np.log1p(np.clip(track_lin * fc, 0, None))
+            track = np.log1p(np.clip(track_lin_wt * fc, 0, ceiling))
         else:
-            track = track * fc
+            track = np.clip(track * fc, 0, ceiling)
     elif mode == 'additive':
         if track_is_log1p:
-            track_lin = np.expm1(track)
-            track = np.log1p(np.clip(track_lin + fold_change_1d, 0, None))
+            track = np.log1p(np.clip(track_lin_wt + fold_change_1d, 0, ceiling))
         else:
-            track = track + fold_change_1d
+            track = np.clip(track + fold_change_1d, 0, ceiling)
     else:
         raise ValueError(f"Unknown delta mode: '{mode}'. Use 'multiplicative' or 'additive'.")
     # Ensure non-negative signal

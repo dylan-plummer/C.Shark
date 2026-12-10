@@ -185,7 +185,7 @@ def compute_hierarchical_rad21_delta(rad21_model, wt_inputs, ko_inputs,
 # ---------------------------------------------------------------------------
 
 def apply_rad21_delta(experimental_rad21_log1p, fold_change, delta,
-                      mode='multiplicative', cap=None):
+                      mode='multiplicative', cap=None, out_cap=None):
     """Apply the hierarchical-model-predicted delta to experimental RAD21 data.
 
     Parameters
@@ -199,7 +199,15 @@ def apply_rad21_delta(experimental_rad21_log1p, fold_change, delta,
         ``'multiplicative'`` — apply fold change in linear space.
         ``'additive'``       — apply additive delta in linear space.
     cap : float or None
-        Fold-change cap for multiplicative mode.
+        Fold-change cap for multiplicative mode.  Bounds the *multiplier*, not
+        the result, so on its own it cannot keep the output in range.
+    out_cap : float or None
+        Upper bound on the *result*, in linear space.  ``None`` (default) uses
+        the experimental RAD21 maximum over this region, keeping the perturbed
+        signal inside the value range the Hi-C model was trained on (these
+        bigwigs are themselves clipped, e.g. ``norm_10`` at 10).  Pass a number
+        to override, or ``np.inf`` for the old unbounded behaviour.  Matches
+        ``out_cap`` of ``enformer_utils.apply_enformer_delta_to_track``.
 
     Returns
     -------
@@ -216,6 +224,9 @@ def apply_rad21_delta(experimental_rad21_log1p, fold_change, delta,
 
     # All modes: work in linear space, return log1p
     result_linear = np.expm1(result)
+    # Ceiling for the perturbed signal: by default the experimental RAD21 maximum here,
+    # so the result stays within the range the model was trained on.
+    ceiling = float(np.nanmax(result_linear)) if out_cap is None else out_cap
 
     if mode == 'multiplicative':
         if cap is not None:
@@ -228,7 +239,7 @@ def apply_rad21_delta(experimental_rad21_log1p, fold_change, delta,
     else:
         raise ValueError(f"Unknown delta mode: '{mode}'. Use 'multiplicative' or 'additive'.")
 
-    result_linear = np.clip(result_linear, 0, None)
+    result_linear = np.clip(result_linear, 0, ceiling)
     return np.log1p(result_linear)  # back to log1p space
 
 
