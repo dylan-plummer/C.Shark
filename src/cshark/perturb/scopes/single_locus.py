@@ -47,6 +47,7 @@ from cshark.inference.tracks_files import get_tracks
 from cshark.perturb.config import WINDOW
 from cshark.perturb.dna import en_dict, reverse_complement
 from cshark.perturb.operators import deletion_with_padding, seq_perturb
+from cshark.perturb.operators.ko_bigwig import open_ko_bigwigs, apply_ko_bigwigs
 from cshark.perturb.output.arcs import write_arcs, write_regions
 from cshark.perturb.output.plots import plot_prediction_matrix, plot_pred_1d_tracks
 from cshark.perturb.models.base import CSharkModel
@@ -184,6 +185,13 @@ def run_single_locus(cfg):
     other_regions = prepare_rad21_input(
         atac_region=atac_region, ctcf_region=ctcf_region, hierarchical_rad21_model=hierarchical_rad21_model, input_track_names=input_track_names, input_track_paths=input_track_paths, model_path=model_path, other_regions=other_regions, seq_region=seq_region)
 
+    # --- --ko-bigwig: measured KO-arm tracks -------------------------------------
+    # Opened here (after prepare_rad21_input, so an inserted rad21 counts as an
+    # input track) and applied further down, right after the --ko edits.
+    ko_bigwig_feats = open_ko_bigwigs(
+        cfg.ko_bigwigs, input_track_names, input_track_paths, ko_data, chr_name,
+        alt_seq_active=alt_fasta is not None, norm='log' if bigwig_log_transform else None)
+
     num_genomic_features = 2 if other_regions is None else 2 + len(other_regions)
     if atac_region is None:
         num_genomic_features -= 1
@@ -305,14 +313,26 @@ def run_single_locus(cfg):
                 ko_mode=[knockout_mode], peak_height=ko_height,
                 left_del_pad=left_del_pad, right_del_pad=right_del_pad)
 
+    # Measured KO tracks: rebind (never modify in place), so the WT copies taken
+    # above stay untouched. Same point in the flow as the full-chromosome scope:
+    # after the --ko edits, before the hierarchical RAD21 update.
+    ctcf_region, atac_region, other_regions = apply_ko_bigwigs(
+        ko_bigwig_feats, chr_name, start, window, ctcf_region, atac_region, other_regions,
+        input_track_names, sum(1 for t in ['ctcf', 'atac'] if t in input_track_names))
+
     # Windows where rad21 itself was perturbed (--ko rad21 ...): there the user's
-    # rad21 is kept instead of the hierarchical update below.
+    # rad21 is kept instead of the hierarchical update below. A measured rad21
+    # (--ko-bigwig rad21) replaces the update over the whole window.
     rad21_override_mask = None
     for d_start, d_width, d_type, *_ in pending_track_perturbations:
         if d_type == 'rad21':
             if rad21_override_mask is None:
                 rad21_override_mask = np.zeros(window, dtype=bool)
             rad21_override_mask[max(0, d_start - start):max(0, d_start - start + d_width)] = True
+    if 'rad21' in ko_bigwig_feats and hierarchical_rad21_model is not None:
+        rad21_override_mask = np.ones(window, dtype=bool)
+        print('[hierarchical] --ko-bigwig rad21: the measured KO rad21 replaces the '
+              'hierarchical update over the whole window.')
 
     # Hierarchical RAD21 update: predict delta and apply to experimental track.
     # rad21 is always in input_track_names here (inserted during track loading if absent).
@@ -399,6 +419,19 @@ def run_single_locus(cfg):
                 print(f'Warning: {ko_data_type} not found in input track names. Skipping KO for {ko_data_type}.')
 
     plot_ko_data = ko_data
+    if ko_bigwig_feats:
+        # KO panel for every measured track, showing what actually fed the model
+        # (the bigwig the user gave, after any hierarchical / deletion steps).
+        other_offset = sum(1 for t in ['ctcf', 'atac'] if t in input_track_names)
+        for name in ko_bigwig_feats:
+            values = (ctcf_region if name == 'ctcf' else
+                      atac_region if name == 'atac' else
+                      other_regions[input_track_names.index(name) - other_offset])
+            write_tmp_pred_bigwig(
+                input_track_paths[input_track_names.index(name)],
+                np.expm1(values) if bigwig_log_transform else values,
+                name, chr_name, start, suffix='ko', window=window)
+        plot_ko_data = ko_data + [t for t in ko_bigwig_feats if t not in ko_data]
     if deletion is not None:
         # KO panel for every input track, showing the actual (deleted) model input.
         write_deletion_ko_bigwigs(

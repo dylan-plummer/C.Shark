@@ -31,6 +31,7 @@ from cshark.inference.utils.hierarchical_utils import (
 )
 from cshark.perturb.config import WINDOW
 from cshark.perturb.operators import deletion_with_padding
+from cshark.perturb.operators.ko_bigwig import open_ko_bigwigs, apply_ko_bigwigs
 from cshark.perturb.models.base import CSharkModel
 from cshark.perturb.seq_source import load_alt_fasta_region, align_alt_to_wt
 
@@ -182,22 +183,8 @@ def run_full_chrom(cfg):
     # Each named track is read from its own bigwig in the KO arm only; the WT arm
     # (and the WT copies the hierarchical delta uses) keeps the --bigwigs track.
     # Read with the same log1p transform load_region applies to the WT tracks.
-    ko_bigwig_feats = {}
-    for name, path in (cfg.ko_bigwigs or {}).items():
-        if name not in input_track_names:
-            raise SystemExit(f'--ko-bigwig {name}: not a model input track {input_track_names}.')
-        if name in ko_data:
-            raise SystemExit(f'--ko-bigwig {name}: also given in --ko; knock it out or replace it, not both.')
-        if alt_seq_active:
-            raise SystemExit('--ko-bigwig cannot be combined with --alt-fasta.')
-        feat = GenomicFeature(path, 'log')
-        if not feat.track_present:
-            raise SystemExit(f'--ko-bigwig {name}: cannot open {path}.')
-        if feat.length(chr_name) is None:
-            raise SystemExit(f'--ko-bigwig {name}: {chr_name} not in {path}.')
-        ko_bigwig_feats[name] = feat
-        print(f'[ko-bigwig] KO-arm {name} read from {path} (WT arm keeps '
-              f'{input_track_paths[input_track_names.index(name)]}).')
+    ko_bigwig_feats = open_ko_bigwigs(cfg.ko_bigwigs, input_track_names, input_track_paths,
+                                      ko_data, chr_name, alt_seq_active=alt_seq_active)
     if use_hierarchical and 'rad21' in ko_bigwig_feats:
         print('[hierarchical] --ko-bigwig rad21: the measured KO rad21 replaces the '
               'hierarchical update in every window.')
@@ -421,14 +408,9 @@ def run_full_chrom(cfg):
                 peak_height=args.peak_height)
             # Measured KO tracks: rebind (never modify in place), so the WT copies
             # taken above stay untouched.
-            for name, feat in ko_bigwig_feats.items():
-                measured = feat.get(chr_name, start, start + window)
-                if name == 'ctcf':
-                    ctcf_region = measured
-                elif name == 'atac':
-                    atac_region = measured
-                else:
-                    other_regions[input_track_names.index(name) - channel_offset] = measured
+            ctcf_region, atac_region, other_regions = apply_ko_bigwigs(
+                ko_bigwig_feats, chr_name, start, window, ctcf_region, atac_region,
+                other_regions, input_track_names, channel_offset)
             if use_hierarchical and ('rad21' in ko_data or 'rad21' in ko_bigwig_feats) \
                     and other_regions is not None:
                 rad21_user_ko = other_regions[rad21_other_idx_hier].copy()
