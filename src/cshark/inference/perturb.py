@@ -7,9 +7,9 @@ import cooler
 import seaborn as sns
 import matplotlib.pyplot as plt
 from tqdm import tqdm
-from importlib.resources import files
 from skimage.transform import resize
 
+from cshark.inference.utils.motif_utils import write_ctcf_motif_bed
 from cshark.data.data_feature import GenomicFeature, HiCFeature, SequenceFeature
 import cshark.inference.utils.inference_utils as infer
 from cshark.inference.utils.inference_utils import write_tmp_cooler, write_tmp_chipseq_ko, knockout_peaks, get_axis_range_from_bigwig, chunk_shuffle, write_tmp_pred_bigwig, oe_normalize_cooler
@@ -1299,12 +1299,9 @@ def single_deletion(output_path, outname, celltype, chr_name, start, deletion_st
                     elif track_max is None and final_track_path is not None:
                         track_max = get_axis_range_from_bigwig(final_track_path, chr_name, start, q=plot_bigwig_q)
                     if final_track_path is not None or wt_track_path is not None:
-                        if canonical_track_name == 'ctcf' and ctcf_motif_p is not None:
+                        if (canonical_track_name == 'ctcf' and ctcf_motif_p is not None and
+                                write_ctcf_motif_bed(assembly, ctcf_motif_p, chr_name)):
                             f.write('[CTCF motif]\n')
-                            motif_file = str(files("cshark").joinpath(f"static/ctcf_motifs_jaspar.bed"))
-                            motifs = pd.read_csv(motif_file, sep='\t', names=['chrom', 'start', 'end', 'strand', 'q'])
-                            motifs = motifs.loc[motifs['q'] > ctcf_motif_p].reset_index(drop=True)
-                            motifs.to_csv('tmp/ctcf_motif.bed', sep='\t', header=False, index=False)
                             f.write('file = tmp/ctcf_motif.bed\n')
                             f.write('file_type = bed\n')
                             f.write('fontsize = 10\n')

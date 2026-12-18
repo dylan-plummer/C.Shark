@@ -42,7 +42,7 @@ Repository = 'https://github.com/dylan-plummer/C.Shark'
 cshark-perturb = 'cshark.inference.perturb:main'
 
 [tool.setuptools.package-data]
-cshark = ["static/*.bed"]
+cshark = ["static/ctcf_motifs/*.bed.gz", "static/ctcf_motifs/README.md"]
 
 [build-system]
 requires = ["setuptools>=61.0.0", "wheel"]

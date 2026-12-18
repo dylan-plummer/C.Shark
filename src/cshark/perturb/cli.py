@@ -78,6 +78,11 @@ def build_parser() -> argparse.ArgumentParser:
                         help='Path to the second allele sequence .fa.gz files')
     parser.add_argument('--bigwigs', nargs='*', required=False, action=ParseKwargs,
                         help='Paths to the bigwig files for genomic features (key=value)')
+    parser.add_argument('--ko-bigwig', dest='ko_bigwigs', nargs='*', required=False, action=ParseKwargs,
+                        help='Measured KO tracks (key=value, e.g. ctcf=ctcf_ko.bw): replace that track in the '
+                             'KO arm only, while the WT arm keeps its --bigwigs track. Each must be on the same '
+                             'scale as its WT track. A measured rad21 replaces the hierarchical RAD21 update. '
+                             'Single-locus and full-chromosome modes (not --allele-haplotype).')
     parser.add_argument('--plot-bigwigs', dest='plot_bigwigs', nargs='+', required=False,
                         help='Names of bigwig tracks to plot (not inputs)')
     parser.add_argument('--plot-pred-bigwigs', dest='plot_pred_bigwigs', nargs='+', required=False,
@@ -86,15 +91,21 @@ def build_parser() -> argparse.ArgumentParser:
                         help='name of data modalities to knockout')
     parser.add_argument('--ko-mode', dest='ko_mode', type=str, nargs='+', default=['zero'], required=False,
                         help='how we simulate the knockout (zero, mean, knockout, shuffle, knockout_shuffle, '
-                             'reverse, reverse_motif, seq, enformer_seq, alphagenome_seq, del)')
+                             'reverse, reverse_motif, seq, enformer_seq, alphagenome_seq, del/deletion/delete). '
+                             'Deletions must use --ko seq: they remove the DNA together with all tracks, '
+                             'several deletions (and other perturbations) can be combined, and results are '
+                             'mapped back to WT coordinates (single-locus mode only).')
     parser.add_argument('--ko-start', dest='deletion_start', nargs='+', type=int, required=False,
-                        help='Starting points for deletion.')
+                        help='Start of each perturbation, in WT (reference) coordinates.')
     parser.add_argument('--ko-width', dest='deletion_width', nargs='+', type=int, required=False,
-                        help='Width for deletion.')
+                        help='Width (bp) of each perturbation.')
     parser.add_argument('--peak-height', dest='peak_height', nargs='+', type=float, default=2.0,
                         help='Peak height threshold for knockout.')
     parser.add_argument('--alt', dest='alt_bp', type=str, nargs='+', required=False,
-                        help='Alt base(s) for seq / enformer_seq / alphagenome_seq ko-modes.')
+                        help='Alt base(s) for seq / enformer_seq / alphagenome_seq ko-modes, or a keyword '
+                             'applied to the whole --ko-width span: shuffle, random, reverse, mask (all N).')
+    parser.add_argument('--seed', dest='seed', type=int, default=None,
+                        help='Random seed for --alt shuffle / random, so a scramble is reproducible.')
     parser.add_argument('--alt-fasta', dest='alt_fasta', type=str, default=None,
                         help='Directory of per-chromosome alternate .fa.gz files (same layout as '
                              '--seq). When set, the entire prediction window is replaced with the '
@@ -107,7 +118,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--hide-line', dest='hide_deletion_line', action='store_true',
                         help='Remove the line showing deletion site')
     parser.add_argument('--whitespace', dest='whitespace', action='store_true',
-                        help='Add whitespace around the deletion site for better visualization')
+                        help='Deprecated, no effect: deletion results are always aligned back to WT '
+                             'coordinates, with fully deleted bins left blank.')
     parser.add_argument('--region', '--locus', dest='region', required=False,
                         help='specific region to visualize, otherwise full 2Mb window')
 
@@ -221,6 +233,12 @@ def main():
     resolve_device(args.device)          # MUST precede the heavy (torch) imports below
     os.makedirs('tmp', exist_ok=True)
     cfg = PerturbConfig.from_args(args)
+
+    # Reject unsupported deletion requests before any model is loaded.
+    from cshark.perturb.operators.deletion import validate_deletion_request
+    validate_deletion_request(cfg)
+    if cfg.ko_bigwigs and cfg.allele_haplotype:
+        raise SystemExit('--ko-bigwig is not supported with --allele-haplotype.')
 
     # Deferred imports: these pull in torch via cshark.inference.utils.
     if cfg.allele_haplotype:
