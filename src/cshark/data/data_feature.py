@@ -1,6 +1,19 @@
+import os
 import gzip
 import numpy as np
 import pyBigWig as pbw
+
+# NumPy madvise()s every large array for transparent huge pages.  On a host with
+# THP defrag=madvise and little free RAM (hiview10), each such page fault can stall
+# on memory compaction: 8 DataLoader workers building 2 Mb windows took 45.8 s per
+# sample with the hint and 1.0 s without it.  The hint is only a performance hint.
+# (Same as NUMPY_MADVISE_HUGEPAGE=0.)
+try:
+    from numpy._core import multiarray as _np_multiarray
+except ImportError:                    # numpy < 2
+    from numpy.core import multiarray as _np_multiarray
+if hasattr(_np_multiarray, '_set_madvise_hugepage'):
+    _np_multiarray._set_madvise_hugepage(False)
 
 
 #: Whether this pyBigWig was compiled against numpy.  Only then does
@@ -256,8 +269,7 @@ class GenomicFeature(GenomicFeatureSingleThread):
     def feature_to_npy(self, chr_name, start, end):
         if self.track_present:
             with pbw.open(self.path) as bw_file:
-                signals = bw_file.values(chr_name, int(start), int(end))
-            return np.array(signals)
+                return np.asarray(bigwig_values(bw_file, chr_name, int(start), int(end)), dtype=np.float64)
         else:
             length = end - start
             return np.array([-1] * length)
@@ -269,6 +281,12 @@ class GenomicFeature(GenomicFeatureSingleThread):
             return length
         else:
             return 0
+
+_SEQ_CACHE = {}
+_SEQ_LUT = np.full(256, 4, dtype=int)
+for _i, _b in enumerate('atcg'):
+    _SEQ_LUT[ord(_b)] = _i
+
 
 class SequenceFeature(Feature):
 
@@ -294,11 +312,16 @@ class SequenceFeature(Feature):
             array: A numpy char array that contains DNA for a chromosome
         '''
         #print(f'Reading sequence: {dna_dir}')
-        with gzip.open(dna_dir, 'r') as f:
-            seq = f.read().decode("utf-8")
-        seq = seq[seq.find('\n'):]
-        seq = seq.replace('\n', '').lower()
-        return seq
+        # One copy per FASTA per process: every celltype's dataset reads the same
+        # chromosomes, and a str is immutable, so they can share it (multi-celltype
+        # training otherwise holds the genome once per celltype).
+        key = os.path.realpath(dna_dir)
+        if key not in _SEQ_CACHE:
+            with gzip.open(dna_dir, 'r') as f:
+                seq = f.read().decode("utf-8")
+            seq = seq[seq.find('\n'):]
+            _SEQ_CACHE[key] = seq.replace('\n', '').lower()
+        return _SEQ_CACHE[key]
         
     def seq_to_npy(self, seq, start, end):
         '''
@@ -310,11 +333,9 @@ class SequenceFeature(Feature):
         Returns:
             array: A numpy char array that contains DNA for a chromosome
         '''
-        seq = seq[start : end]
-        en_dict = {'a' : 0, 't' : 1, 'c' : 2, 'g' : 3, 'n' : 4, 'y': 4, 'r':4, 'w':4, 's':4, 'm':4, 'k':4, 'h':4, 'b':4, 'v':4, '-':4}
-        en_seq = [en_dict[ch] for ch in seq]
-        np_seq = np.array(en_seq, dtype = int)
-        return np_seq
+        # a/t/c/g -> 0-3, anything else (n and other IUPAC codes) -> 4; a lookup
+        # table instead of a per-base dict lookup (~50x faster on a 2 Mb window).
+        return _SEQ_LUT[np.frombuffer(seq[start:end].encode('ascii'), dtype=np.uint8)]
 
     def onehot_encode(self, seq):
         ''' 

@@ -25,7 +25,15 @@ from cshark.inference.utils.inference_utils import preprocess_default
 # Model loading
 # ---------------------------------------------------------------------------
 
-def load_hierarchical_rad21_predictor(checkpoint_path, device=None, n_input_tracks=None):
+def raw_1d_to_linear(raw, target_loss='mse_log1p'):
+    """A layer-2/3 1D head's raw output -> linear signal, per the checkpoint's
+    --target-loss: log1p for mse_log1p (expm1), log rate for poisson (exp)."""
+    if target_loss == 'poisson':
+        return torch.exp(raw.float().clamp(max=30.0))
+    return torch.clamp(torch.expm1(raw), min=0)
+
+
+def load_hierarchical_rad21_predictor(checkpoint_path, device=None, n_input_tracks=None, condition=None):
     """Load the RAD21 predictor (``input_pred_model``) from a hierarchical
     training checkpoint.
 
@@ -36,6 +44,9 @@ def load_hierarchical_rad21_predictor(checkpoint_path, device=None, n_input_trac
     device : torch.device or None
     n_input_tracks : int or None
         Auto-detected from checkpoint if None.
+    condition : str or None
+        Named condition from the checkpoint table. Defaults to untagged_untreated
+        when present, otherwise the zero vector.
 
     Returns
     -------
@@ -67,45 +78,25 @@ def load_hierarchical_rad21_predictor(checkpoint_path, device=None, n_input_trac
         print(f"[hierarchical] Auto-detected n_input_tracks={n_input_tracks} "
               f"from checkpoint tracks: {input_tracks}")
 
-    model_name = hparams.get('model_type', 'MultiTaskConvTransModel')
-    ModelClass = getattr(corigami_models, model_name)
-
-    conditioning_vec = hparams.get('conditioning_vec', None)
-    conditioning_vec_size = None
-    if conditioning_vec is not None:
-        conditioning_vec_size = len(conditioning_vec[0].split(','))
-
-    rad21_model = ModelClass(
-        num_genomic_features=n_input_tracks,
-        num_target_tracks=1,
-        conditioning_vec_size=conditioning_vec_size,
-        mid_hidden=hparams.get('model_latent_dim', 256),
-        predict_hic=False,
-        diploid=hparams.get('dataset_assembly2', None) is not None,
-        predict_1d=True,
-        target_mat_size=hparams.get('mat_size', 512),
-        target_1d_length=hparams.get('target_1d_size', 8192),
-        recon_1d=hparams.get('recon_1d', True),
-        seq_filter_size=hparams.get('seq_filter_size', 3),
-        activation_1d=None,
-        # --layer2-no-seq: same input layout, sequence channels ignored.
-        use_seq=not hparams.get('layer2_no_seq', False),
-    )
+    rad21_model = corigami_models.build_hierarchical_model(
+        hparams, 2, n_input_tracks, 1, inference=True, condition=condition)
 
     state_dict = checkpoint['state_dict']
     inner_weights = {}
     for key, value in state_dict.items():
         if key.startswith('input_pred_model.'):
-            inner_weights[key.replace('input_pred_model.', '')] = value
+            inner_weights[key[len('input_pred_model.'):]] = value
 
     if not inner_weights:
         print(f"[hierarchical] Warning: No 'input_pred_model.*' keys found. "
               f"Assuming checkpoint is already the inner model.")
         for key, value in state_dict.items():
             if key.startswith('model.'):
-                inner_weights[key.replace('model.', '')] = value
+                inner_weights[key[len('model.'):]] = value
 
     rad21_model.load_state_dict(inner_weights)
+    # How to read its output (see raw_1d_to_linear).
+    rad21_model.target_loss = hparams.get('target_loss', 'mse_log1p')
     rad21_model.eval()
     rad21_model.to(device)
 
@@ -127,7 +118,7 @@ def predict_rad21(rad21_model, inputs_tensor, rad21_idx, device=None):
         to the model).  Pass ``None`` when the RAD21 track is already absent
         from ``inputs_tensor`` (prediction-only mode).
 
-    Returns the predicted RAD21 signal in **linear space** (expm1 applied).
+    Returns the predicted RAD21 signal in **linear space** (exp for Poisson, expm1 for log-MSE).
     """
     if device is None:
         device = next(rad21_model.parameters()).device
@@ -136,7 +127,7 @@ def predict_rad21(rad21_model, inputs_tensor, rad21_idx, device=None):
 
     if rad21_idx is not None:
         # Remove the experimental RAD21 channel so the model doesn't see it
-        abs_idx = 5 + rad21_idx
+        abs_idx = rad21_model.encoder.num_bases + rad21_idx
         inputs_no_rad21 = torch.cat([
             inputs[:, :, :abs_idx],
             inputs[:, :, abs_idx + 1:]
@@ -148,9 +139,10 @@ def predict_rad21(rad21_model, inputs_tensor, rad21_idx, device=None):
     with torch.no_grad():
         output = rad21_model(inputs_no_rad21)
 
-    # Model outputs log1p space; convert to linear for consistent delta computation
+    # Use the checkpoint loss to convert predictions to linear signal.
     pred_1d = output['1d']
-    rad21_pred = torch.expm1(pred_1d[:, :, 0]).squeeze().cpu().numpy()
+    rad21_pred = raw_1d_to_linear(pred_1d[:, :, 0], getattr(rad21_model, 'target_loss', 'mse_log1p'))
+    rad21_pred = rad21_pred.squeeze().cpu().numpy()
     rad21_pred = np.clip(rad21_pred, 0, None)
 
     return rad21_pred  # linear space

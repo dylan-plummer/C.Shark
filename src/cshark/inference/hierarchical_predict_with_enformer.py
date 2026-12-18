@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 from requests import get
 import torch
+from cshark.model.corigami_models import mark_module_1d_outputs
 import torch.nn.functional as F
 import lightning as pl
 import matplotlib.pyplot as plt
@@ -333,11 +334,12 @@ class TrainModule(pl.LightningModule):
             predict_hic=False,
             diploid=args.dataset_assembly2 is not None,
             predict_1d=True,
-            target_mat_size=args.mat_size,
+            target_mat_size=getattr(args, 'layer2_mat_size', None) or args.mat_size,
             target_1d_length=args.target_1d_size,
             recon_1d=args.recon_1d,
             seq_filter_size=args.seq_filter_size,
-            activation_1d=None
+            use_seq=not getattr(args, 'layer2_no_seq', False),
+            activation_1d=None,
         )
         self.target_map ={'ctcf': 'CTCF:H1-hESC', 
                           'atac': 'DNASE:H1-hESC', 
@@ -546,7 +548,8 @@ class TrainModule(pl.LightningModule):
             target_1d_length=args.target_1d_size,
             recon_1d=args.recon_1d,
             seq_filter_size=args.seq_filter_size,
-            activation_1d=None
+            use_seq=not getattr(args, 'layer3_no_seq', False),
+            activation_1d=None,
         )
         if args.model_path is not None:
             checkpoint = torch.load(args.model_path, map_location='cuda' if torch.cuda.is_available() else 'cpu')
@@ -864,6 +867,7 @@ def main():
     checkpoint = torch.load(args.model_path, map_location=device)
     hparams = argparse.Namespace(**checkpoint['hyper_parameters'])
     module = TrainModule.load_from_checkpoint(args.model_path, args=hparams)
+    mark_module_1d_outputs(module)   # Poisson checkpoints: 1D heads -> log1p
     inner_model = module.input_pred_model
     inner_model.eval()
     inner_model.to(device)

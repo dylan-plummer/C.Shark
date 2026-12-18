@@ -71,7 +71,7 @@ from sklearn.metrics import roc_curve, roc_auc_score, average_precision_score
 from tqdm import tqdm
 
 from cshark.data.data_feature import SequenceFeature, bigwig_values
-from cshark.inference.utils.hierarchical_utils import load_hierarchical_rad21_predictor
+from cshark.inference.utils.hierarchical_utils import load_hierarchical_rad21_predictor, raw_1d_to_linear
 from cshark.perturb.operators.track_ops import track_ko
 
 WINDOW = 2097152
@@ -90,16 +90,21 @@ def build_parser():
     p.add_argument('--wt-dir', default=f'{DATA}/Hsieh_CTCF_WT_5kb_norm_10',
                    help='WT celltype dir; its genomic_features/ supplies the model inputs and WT RAD21.')
     p.add_argument('--ko-dir', default=f'{DATA}/Hsieh_CTCF_KO_5kb_norm_10')
-    p.add_argument('--ko-rad21', default=None,
-                   help='Experimental RAD21 after CTCF depletion, under <ko-dir>/genomic_features/ (legacy '
-                        'truth, without --ko-rad21-raw). Default: exp_rad21_after_ctcf_ko_hsieh_0_10.bw.')
+    p.add_argument('--ko-rad21', default='exp_rad21_after_ctcf_ko_hsieh_0_10.bw',
+                   help='Experimental RAD21 after CTCF depletion, under <ko-dir>/genomic_features/.')
+    p.add_argument('--input-dir', default=None,
+                   help='Celltype dir whose genomic_features/ supplies the model inputs instead of --wt-dir '
+                        '(a model trained on another track recipe).  WT RAD21, the peaks and the site classes '
+                        'still come from --wt-dir, so the peak set is the same for every model.')
     p.add_argument('--seq-dir', default=None, help='Default: <wt-dir>/../dna_sequence.')
     p.add_argument('--chroms', nargs='+', default=['chr10', 'chr15'],
                    help='Default: the trainer\'s val (chr10) and test (chr15) chromosomes, never trained on.')
     p.add_argument('--out-dir', default=None,
                    help='Default: benchmarks/rad21_ctcf_ko/<checkpoint name>.')
     p.add_argument('--label', default=None, help='Name used in figure titles. Default: checkpoint name.')
-    p.add_argument('--ctcf-ko-mode', default='knockout')
+    p.add_argument('--ctcf-ko-mode', default='knockout',
+                   help="Simulated CTCF depletion: 'knockout' (peaks -> background, default), 'residual_<f>' (keep f of "
+                        "the signal above background, e.g. residual_0.06), or any perturb.track_ko mode.")
     p.add_argument('--ctcf-ko-peak-height', type=float, default=0.5,
                    help='Peak threshold of the knockout, in log1p units (default 0.5, as in the '
                         'RAD21 perturbation scripts and evaluate_ctcf_ko_rna.py).')
@@ -125,6 +130,9 @@ def build_parser():
                    help='How the KO library is matched to WT before the WT divisor: background = '
                         'trimmed mean of the non-peak signal per chromosome (default); library = '
                         'total coverage (leaves the KO background raised by the reads that left the peaks).')
+    g.add_argument('--ko-ctcf-scaled', default=None,
+                   help='Measured CTCF after depletion already on the scale of the input ctcf.bw (e.g. '
+                        'normalize_tracks.py scale --wt-sidecar); used as is instead of --wt/ko-ctcf-raw.')
     g.add_argument('--no-measured-ctcf', dest='measured_ctcf', action='store_false',
                    help='Skip the koexp arm.')
 
@@ -151,6 +159,17 @@ def build_parser():
     g.add_argument('--context-tracks', nargs='+', default=['atac', 'h3k27ac', 'h3k4me3'],
                    help='WT tracks drawn under the RAD21/CTCF rows.')
     g.add_argument('--seed', type=int, default=0)
+
+    g = p.add_argument_group('resolution')
+    g.add_argument('--eval-bin-bp', type=int, default=None,
+                   help='Grid the peak benchmark is scored on (a multiple of the model\'s output bin; '
+                        'predictions are averaged into it). Default: the model\'s own bin. Pass the same '
+                        'value (e.g. 64) to compare models of different output resolution on one peak set.')
+    g.add_argument('--fine-bin-bp', type=int, default=16,
+                   help='Common fine grid of the WT resolution metrics; coarser predictions are linearly '
+                        'interpolated onto it. 0 skips them.')
+    g.add_argument('--fine-window-bp', type=int, default=1024,
+                   help='Half-window around each peak for summit placement, shape and width.')
 
     g = p.add_argument_group('gene loci')
     g.add_argument('--genes', nargs='+', default=None,
@@ -252,6 +271,36 @@ class PairedRawTrack:
         return out
 
 
+def simulate_ctcf_ko(t, args, log_tracks):
+    """Simulated CTCF depletion of one window's CTCF input (``t`` in model-input space).
+
+    residual_<f>  partial depletion: keep the window's background (median, linear units) and scale everything above it
+                  by f, so f of the CTCF signal is left at every site (a degron leaves a few percent)
+    otherwise     perturb.track_ko (default 'knockout': called peaks replaced by local background)
+    """
+    mode = args.ctcf_ko_mode
+    if mode.startswith('residual_'):
+        f = float(mode.split('_', 1)[1])
+        lin = np.expm1(t.astype(np.float64)) if log_tracks else t.astype(np.float64)
+        bg = float(np.median(lin))
+        lin = np.where(lin > bg, bg + f * (lin - bg), lin)
+        return (np.log1p(lin) if log_tracks else lin).astype(np.float32)
+    return track_ko(0, WINDOW, t.astype(np.float64).copy(), window=WINDOW, ko_mode=mode,
+                    peak_height=args.ctcf_ko_peak_height).astype(np.float32)
+
+
+class ScaledCtcfKO:
+    """Measured CTCF after depletion that is already on the input scale (read as is)."""
+
+    def __init__(self, path):
+        self.path = path
+        self.stats = {'ko_ctcf_scaled': path}
+
+    def window(self, chrom, start, end):
+        with pyBigWig.open(self.path) as b:
+            return np.nan_to_num(bigwig_values(b, chrom, start, end), nan=0.0).astype(np.float32)
+
+
 # ---------------------------------------------------------------------------
 # Prediction
 # ---------------------------------------------------------------------------
@@ -267,8 +316,8 @@ class Predictor:
     def _forward(self, xs):
         x = torch.from_numpy(np.stack(xs)).to(self.device)
         with torch.no_grad():
-            y = self.model(x)['1d'][:, :, 0].float()
-        return np.clip(torch.expm1(y).cpu().numpy(), 0, None)
+            y = raw_1d_to_linear(self.model(x)['1d'][:, :, 0].float(), getattr(self.model, 'target_loss', 'mse_log1p'))
+        return np.clip(y.cpu().numpy(), 0, None)
 
     def _inputs(self, chrom, seq, bws, ws):
         onehot = seq.get(ws, ws + WINDOW).astype(np.float32)
@@ -278,9 +327,7 @@ class Predictor:
         tracks = [to_in(t) for t in tracks]
         c = self.ctcf_i
         arms = {'wt': tracks, 'ko': list(tracks)}
-        arms['ko'][c] = track_ko(0, WINDOW, tracks[c].astype(np.float64).copy(), window=WINDOW,
-                                 ko_mode=self.args.ctcf_ko_mode,
-                                 peak_height=self.args.ctcf_ko_peak_height).astype(np.float32)
+        arms['ko'][c] = simulate_ctcf_ko(tracks[c], self.args, self.log_tracks)
         if self.measured is not None:
             arms['koexp'] = list(tracks)
             arms['koexp'][c] = to_in(self.measured.window(chrom, ws, ws + WINDOW))
@@ -795,26 +842,16 @@ def main():
     log_tracks = hp.get('bigwig_log_transform', True)
     n_out = hp.get('target_1d_size', 8192)
     bin_bp = WINDOW // n_out
-    feat_dir = os.path.join(args.wt_dir, 'genomic_features')
+    feat_dir = os.path.join(args.input_dir or args.wt_dir, 'genomic_features')
     track_paths = [os.path.join(feat_dir, f'{f}.bw') for f in in_feats]
-    wt_rad21 = os.path.join(feat_dir, 'rad21.bw')
-    if args.ko_rad21_raw:
-        rad21_raw = PairedRawTrack('rad21', args.wt_rad21_raw, args.ko_rad21_raw, wt_rad21, args.rad21_ko_scaling,
-                                   strict=False)
-
-        def exp_rad21(chrom, n_bins, bin_bp, start_bin=0):
-            return tuple(rad21_raw.binned(chrom, n_bins, bin_bp, start_bin, w) for w in ('wt', 'ko'))
-    else:
-        rad21_raw = None
-        ko_rad21 = os.path.join(args.ko_dir, 'genomic_features', args.ko_rad21)
-
-        def exp_rad21(chrom, n_bins, bin_bp, start_bin=0):
-            return (binned_bigwig(wt_rad21, chrom, n_bins, bin_bp, start_bin),
-                    binned_bigwig(ko_rad21, chrom, n_bins, bin_bp, start_bin))
+    wt_rad21 = os.path.join(args.wt_dir, 'genomic_features', 'rad21.bw')
+    ko_rad21 = os.path.join(args.ko_dir, 'genomic_features', args.ko_rad21)
     measured = None
-    if args.measured_ctcf:
-        measured = PairedRawTrack('ctcf', args.wt_ctcf_raw, args.ko_ctcf_raw, os.path.join(feat_dir, 'ctcf.bw'),
-                                  args.ctcf_ko_scaling, strict=True)
+    if args.measured_ctcf and args.ko_ctcf_scaled:
+        measured = ScaledCtcfKO(args.ko_ctcf_scaled)
+    elif args.measured_ctcf:
+        measured = MeasuredCtcfKO(args.wt_ctcf_raw, args.ko_ctcf_raw, os.path.join(feat_dir, 'ctcf.bw'),
+                                  args.ctcf_ko_scaling)
     arms = [a for a in ARMS if a == 'ko' or measured is not None]
     predictor = Predictor(model, track_paths, in_feats.index('ctcf'), log_tracks, n_out, seq_dir, args, device,
                           measured)
@@ -837,15 +874,160 @@ def main():
                    out_dir, exp_rad21)
 
 
-def benchmark(predictor, arms, args, label, out_dir, chrom_sizes, scale_cache, exp_rad21,
-              in_feats, hp, measured, rad21_raw):
-    bin_bp = predictor.bin_bp
+def coarsen(v, f):
+    """Mean of consecutive groups of ``f`` bins (NaN if any member is)."""
+    if f == 1:
+        return v
+    n = len(v) // f
+    return v[:n * f].reshape(n, f).mean(1)
+
+
+# ---------------------------------------------------------------------------
+# Resolution (WT only: the KO RAD21 bigwig is 50 bp-binned)
+# ---------------------------------------------------------------------------
+FINE_SCALES = (16, 32, 64, 128, 256, 512, 1024, 2048)
+
+
+def to_fine(v, src_bp, fb, n_fine):
+    """Per-bin values at ``src_bp`` bin centres, linearly interpolated onto ``fb`` bins."""
+    if src_bp == fb:
+        return v[:n_fine]
+    xs = np.arange(len(v)) * src_bp + src_bp / 2
+    xf = np.arange(n_fine) * fb + fb / 2
+    out = np.interp(xf, xs, np.nan_to_num(v, nan=0.0)).astype(np.float32)
+    out[np.interp(xf, xs, np.isfinite(v).astype(np.float32)) < 0.999] = np.nan
+    return out
+
+
+NORM_CAP = 10.0      # normalize_bigwig.py clips every *_norm_10 track at this value
+
+
+def summit_center(v, frac=0.9):
+    """Centre (in bins, float) of the contiguous run around argmax within ``frac``
+    of the maximum.  Strong peaks in the *_norm_10 tracks are clipped flat at
+    NORM_CAP over hundreds of bp, where argmax would return the plateau's left edge."""
+    i = int(np.argmax(v))
+    thr = frac * v[i]
+    lo = i
+    while lo > 0 and v[lo - 1] >= thr:
+        lo -= 1
+    hi = i
+    while hi < len(v) - 1 and v[hi + 1] >= thr:
+        hi += 1
+    return 0.5 * (lo + hi)
+
+
+def fwhm_bins(v, i):
+    """Contiguous bins around ``i`` at or above half-way between the window minimum and v[i]."""
+    thr = v.min() + 0.5 * (v[i] - v.min())
+    lo = i
+    while lo > 0 and v[lo - 1] >= thr:
+        lo -= 1
+    hi = i
+    while hi < len(v) - 1 and v[hi + 1] >= thr:
+        hi += 1
+    return hi - lo + 1
+
+
+def fine_scale_chrom(chrom, native, model_bp, summit_bp, exp_wt_peak, args, wt_rad21, ctcf_bw, acc):
+    """WT resolution metrics on the common ``--fine-bin-bp`` grid for one chromosome.
+
+    Appends to ``acc`` (multi-scale correlation inputs) and returns
+    (per-peak rows, per-peak profiles (N, 3, L): exp, pred, CTCF input).
+    """
+    fb = args.fine_bin_bp
+    n = len(native['pred_wt']) * model_bp // fb
+    exp = binned_bigwig(wt_rad21, chrom, n, fb)
+    pred = to_fine(native['pred_wt'], model_bp, fb, n)
+    ctcf = binned_bigwig(ctcf_bw, chrom, n, fb)
+    ok = np.isfinite(pred)
+    # Bins within 2 kb of a peak: genome-wide correlation is mostly background.
+    r = 2000 // fb
+    edge = np.zeros(n + 1, np.int32)
+    c = (np.asarray(summit_bp) // fb).astype(int)
+    np.add.at(edge, np.clip(c - r, 0, n), 1)
+    np.add.at(edge, np.clip(c + r + 1, 0, n), -1)
+    near = np.cumsum(edge[:-1]) > 0
+    for s in FINE_SCALES:
+        if s % fb:
+            continue
+        k = s // fb
+        m = n // k
+        e = exp[:m * k].reshape(m, k).mean(1)
+        p = pred[:m * k].reshape(m, k).mean(1)
+        valid = ok[:m * k].reshape(m, k).all(1)
+        nk = valid & near[:m * k].reshape(m, k).any(1)
+        a = acc.setdefault(s, {'all': ([], []), 'near_peaks': ([], []), 'ceiling': ([], [])})
+        a['all'][0].append(e[valid]); a['all'][1].append(p[valid])
+        a['near_peaks'][0].append(e[nk]); a['near_peaks'][1].append(p[nk])
+        # Ceiling: the experiment coarsened to s and interpolated back to the
+        # fine grid -- what a perfect s-bp model could score at fb near peaks.
+        up = to_fine(e, s, fb, m * k)
+        fm = near[:m * k] & ok[:m * k]
+        a['ceiling'][0].append(exp[:m * k][fm]); a['ceiling'][1].append(up[fm])
+
+    w = args.fine_window_bp // fb
+    rows, profiles = [], []
+    for sbp, ew in zip(summit_bp, exp_wt_peak):
+        i = int(sbp) // fb
+        lo, hi = i - w, i + w + 1
+        if lo < 0 or hi > n or not ok[lo:hi].all():
+            continue
+        e, p, cc = exp[lo:hi], pred[lo:hi], ctcf[lo:hi]
+        es, ps = int(e.argmax()), int(p.argmax())
+        ec = summit_center(e)
+        shape = float(pearsonr(e, p)[0]) if e.std() > 0 and p.std() > 0 else np.nan
+        rows.append({'chrom': chrom, 'summit': int(sbp), 'exp_wt': float(ew),
+                     'exp_clipped': bool(e.max() >= 0.999 * NORM_CAP),
+                     'pred_offset_bp': (summit_center(p) - ec) * fb, 'ctcf_offset_bp': (summit_center(cc) - ec) * fb,
+                     'shape_r': shape, 'exp_fwhm_bp': fwhm_bins(e, es) * fb,
+                     'pred_fwhm_bp': fwhm_bins(p, ps) * fb, 'exp_max': float(e.max()),
+                     'pred_max': float(p.max())})
+        profiles.append(np.stack([e, p, cc]))
+    return rows, profiles
+
+
+def summarize_fine(fdf, acc):
+    out = {'multiscale_pearson_log1p': {}}
+    for s, a in sorted(acc.items()):
+        row = {}
+        for k, (e, p) in a.items():
+            e, p = np.concatenate(e), np.concatenate(p)
+            row[k] = float(pearsonr(np.log1p(e), np.log1p(p))[0])
+        out['multiscale_pearson_log1p'][s] = row
+    strong = fdf[fdf.exp_wt >= fdf.exp_wt.median()]
+    for name, d in (('all_peaks', fdf), ('strong_wt_peaks', strong)):
+        po, co = d.pred_offset_bp.abs(), d.ctcf_offset_bp.abs()
+        out[name] = {
+            'n': int(len(d)),
+            'frac_exp_clipped': float(d.exp_clipped.mean()),
+            'median_abs_summit_offset_bp': float(po.median()),
+            **{f'frac_summit_within_{b}bp': float((po <= b).mean()) for b in (32, 64, 128)},
+            'ctcf_summit_baseline_median_abs_offset_bp': float(co.median()),
+            'ctcf_summit_baseline_frac_within_64bp': float((co <= 64).mean()),
+            'median_shape_r': float(d.shape_r.median()),
+            'median_exp_fwhm_bp': float(d.exp_fwhm_bp.median()),
+            'median_pred_fwhm_bp': float(d.pred_fwhm_bp.median()),
+            'median_fwhm_ratio_pred_over_exp': float((d.pred_fwhm_bp / d.exp_fwhm_bp).median()),
+        }
+    return out
+
+
+def benchmark(predictor, arms, args, label, out_dir, chrom_sizes, scale_cache, wt_rad21, ko_rad21,
+              in_feats, hp, measured):
+    model_bp = predictor.bin_bp
+    bin_bp = args.eval_bin_bp or model_bp
+    if bin_bp % model_bp:
+        raise SystemExit(f'--eval-bin-bp {bin_bp} is not a multiple of the model\'s {model_bp} bp bins.')
+    fine = args.fine_bin_bp > 0
+    ctcf_bw = os.path.join(args.wt_dir, 'genomic_features', 'ctcf.bw')
     hw = args.peak_half_width_bp // bin_bp
     pc = args.pseudocount
-    rows, store = [], {}
+    rows, store, fine_rows, fine_profiles, fine_acc = [], {}, [], [], {}
     bin_stats = {k: ([], []) for k in ('wt', *arms)}
     for chrom in args.chroms:
-        pred = predictor.chrom(chrom, chrom_sizes[chrom])
+        native = predictor.chrom(chrom, chrom_sizes[chrom])
+        pred = {k: coarsen(v, bin_bp // model_bp) for k, v in native.items()}
         n_bins = len(pred['pred_wt'])
         exp_wt, exp_ko = exp_rad21(chrom, n_bins, bin_bp)
         covered = np.isfinite(pred['pred_wt'])
@@ -868,9 +1050,17 @@ def benchmark(predictor, arms, args, label, out_dir, chrom_sizes, scale_cache, e
         for a in arms:
             raw = np.log2((d[f'pred_{a}'] + pc) / (d.pred_wt + pc))
             d[f'pred_lfc_raw_{a}'] = raw
-            d[f'pred_lfc_{a}'] = raw - (raw.median() if args.center_lfc else 0.0)
-        if args.loci_per_class > 0:      # per-bin tracks for the locus gallery
-            store[chrom] = dict(pred, exp_wt=exp_wt, exp_ko=exp_ko / scale_cache[chrom])
+            d[f'pred_lfc_{a}'] = raw - raw.median()
+        if args.loci_per_class > 0:      # per-bin tracks for the locus gallery, at the model's resolution
+            nb = len(native['pred_wt'])
+            store[chrom] = dict(native, exp_wt=binned_bigwig(wt_rad21, chrom, nb, model_bp),
+                                exp_ko=binned_bigwig(ko_rad21, chrom, nb, model_bp) / scale_cache[chrom])
+        if fine:
+            fr, fp = fine_scale_chrom(chrom, native, model_bp, d.summit.values, d.exp_wt.values, args,
+                                      wt_rad21, ctcf_bw, fine_acc)
+            fine_rows += fr
+            fine_profiles += fp
+        del native
         print(f'[rad21-ko] {chrom}: {len(d)} peaks; median raw log2 KO/WT exp {d.exp_lfc_raw.median():+.2f}, '
               + ', '.join(f'pred ({a}) {d[f"pred_lfc_raw_{a}"].median():+.2f}' for a in arms))
         rows.append(d)
@@ -894,6 +1084,7 @@ def benchmark(predictor, arms, args, label, out_dir, chrom_sizes, scale_cache, e
     m = {
         'checkpoint': args.checkpoint, 'label': label, 'input_features': in_feats,
         'uses_sequence': not hp.get('layer2_no_seq', False), 'chroms': args.chroms, 'bin_bp': bin_bp,
+        'model_bin_bp': model_bp,
         'n_peaks': int(len(df)), 'settings': {k: v for k, v in vars(args).items() if k != 'checkpoint'},
         'lfc_centred': args.center_lfc,
         'rad21_truth': ({'mode': 'raw', 'wt': args.wt_rad21_raw, 'ko': args.ko_rad21_raw} if rad21_raw else
@@ -921,6 +1112,14 @@ def benchmark(predictor, arms, args, label, out_dir, chrom_sizes, scale_cache, e
             'lost_roc_ctcf_removed_baseline': roc_block(lost, df[f'ctcf_removed_{a}'].values),
             'gained_roc': roc_block(gained, df[f'pred_score_gained_{a}'].values),
         }
+    if fine:
+        fdf = pd.DataFrame(fine_rows)
+        m['fine_scale'] = {'fine_bin_bp': args.fine_bin_bp, 'window_bp': args.fine_window_bp,
+                           **summarize_fine(fdf, fine_acc)}
+        fdf.to_csv(os.path.join(out_dir, 'fine.tsv'), sep='\t', index=False)
+        np.savez_compressed(os.path.join(out_dir, 'fine_profiles.npz'), profiles=np.stack(fine_profiles),
+                            chrom=fdf.chrom.values.astype(str), summit=fdf.summit.values,
+                            fine_bin_bp=args.fine_bin_bp, channels=np.array(['exp_wt', 'pred_wt', 'ctcf_wt']))
     df.to_csv(os.path.join(out_dir, 'peaks.tsv'), sep='\t', index=False)
     with open(os.path.join(out_dir, 'metrics.json'), 'w') as f:
         json.dump(m, f, indent=2)
@@ -928,7 +1127,7 @@ def benchmark(predictor, arms, args, label, out_dir, chrom_sizes, scale_cache, e
         plot_benchmark(df, m, a, label, os.path.join(out_dir, f'fig_benchmark{ARMS[a][0]}'))
         plot_log2fc(df, m, a, label, os.path.join(out_dir, f'fig_log2fc{ARMS[a][0]}'))
     if args.loci_per_class > 0:
-        plot_loci(df, store, label, args, out_dir, bin_bp)
+        plot_loci(df, store, label, args, out_dir, model_bp)
 
     fmt = lambda b: 'n/a' if b is None else f'AUC {b["auc"]:.3f}, AUPRC {b["auprc"]:.3f} (n={b["n_pos"]})'
     print(f'\n[rad21-ko] {label}: {len(df)} peaks on {args.chroms}')
@@ -943,6 +1142,19 @@ def benchmark(predictor, arms, args, label, out_dir, chrom_sizes, scale_cache, e
         print(f'    lost ROC   model {fmt(x["lost_roc"])} | CTCF-removed baseline '
               f'{fmt(x["lost_roc_ctcf_removed_baseline"])}')
         print(f'    gained ROC model {fmt(x["gained_roc"])}')
+    if fine:
+        fs = m['fine_scale']
+        ms = fs['multiscale_pearson_log1p']
+        print(f'  [WT resolution, {args.fine_bin_bp} bp grid; model bins {model_bp} bp]')
+        print('    scale (bp)      ' + ''.join(f'{s:>7d}' for s in ms))
+        for k in ('near_peaks', 'ceiling', 'all'):
+            print(f'    {k:15s} ' + ''.join(f'{ms[s][k]:7.3f}' for s in ms))
+        st = fs['strong_wt_peaks']
+        print(f'    strong WT peaks (n={st["n"]}): summit |offset| median {st["median_abs_summit_offset_bp"]:.0f} bp, '
+              f'within 64 bp {st["frac_summit_within_64bp"]:.2f} (CTCF-summit baseline '
+              f'{st["ctcf_summit_baseline_median_abs_offset_bp"]:.0f} bp, {st["ctcf_summit_baseline_frac_within_64bp"]:.2f}); '
+              f'shape r {st["median_shape_r"]:.3f}; FWHM pred/exp {st["median_pred_fwhm_bp"]:.0f}/'
+              f'{st["median_exp_fwhm_bp"]:.0f} bp')
     print(f'  -> {out_dir}')
 
 

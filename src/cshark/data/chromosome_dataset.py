@@ -6,10 +6,28 @@ import re
 import pandas as pd
 import numpy as np
 
+from scipy.ndimage import gaussian_filter, map_coordinates
 from skimage.transform import resize
 from torch.utils.data import Dataset
 
 import cshark.data.data_feature as data_feature
+
+def _f32(x):
+    """float32 view/copy of an array (None and non-arrays pass through)."""
+    return x.astype(np.float32, copy=False) if isinstance(x, np.ndarray) else x
+
+
+def aligned_hic(source, start, end, res, image_scale):
+    """Sample the native map at output bin centers, including the partial final bin."""
+    origin = start - start % res
+    n = (end - origin + res - 1) // res
+    mat = source.get(origin, window=n * res, res=res).astype(np.float32, copy=False)
+    step = (end - start) / (image_scale * res)
+    if step > 1:
+        mat = gaussian_filter(mat, sigma=(step - 1) / 2)
+    centers = (start - origin) / res + (np.arange(image_scale) + 0.5) * step - 0.5
+    return map_coordinates(mat, np.meshgrid(centers, centers, indexing='ij'), order=1, mode='nearest')
+
 
 class ChromosomeDataset(Dataset):
     '''
@@ -34,8 +52,12 @@ class ChromosomeDataset(Dataset):
                  hic_log_transform=True,
                  use_aug = True,
                  ctcf_ko=False,
-                 allow_missing_hic=False):
+                 allow_missing_hic=False,
+                 noise_free_idx=(),
+                 hierarchical_targets=False):
+        self.hierarchical_targets = hierarchical_targets
         self.use_aug = use_aug
+        self.noise_free_idx = set(noise_free_idx)   # input tracks kept noise-free
         self.ctcf_ko = ctcf_ko
         self.res = target_res # 10kb resolution
         self.target_1d_len = target_1d_size
@@ -114,16 +136,24 @@ class ChromosomeDataset(Dataset):
             start, end = self.shift_fix(target_size, start, end)
 
         seq, features, mat, target_1d_tracks = self.get_data_at_interval(start, end)
+        # float32 throughout: the trainer casts inputs with .float() anyway, and a
+        # 2 Mb window in float64 is ~200 MB per sample to push through the
+        # DataLoader's shared memory (plus the augmentation arithmetic on it).
+        seq = _f32(seq)
+        features = [_f32(item) for item in features]
+        if target_1d_tracks is not None:
+            target_1d_tracks = [_f32(item) for item in target_1d_tracks]
         if self.seq2:
-            seq2 = self.seq2.get(start, end)
+            seq2 = _f32(self.seq2.get(start, end))
 
         if self.use_aug:
             # Extra on sequence
             seq = self.gaussian_noise(seq, 0.1)
             # Genomic features
-            features = [self.gaussian_noise(item, 0.1) for item in features]
-            if self.predict_1d:
-               target_1d_tracks = [self.gaussian_noise(item, 0.1) for item in target_1d_tracks]
+            features = [item if i in self.noise_free_idx else self.gaussian_noise(item, 0.1)
+                        for i, item in enumerate(features)]
+            if self.predict_1d and not self.hierarchical_targets:
+                target_1d_tracks = [self.gaussian_noise(item, 0.1) for item in target_1d_tracks]
             # Reverse complement all data
             if self.seq2:
                 seq2 = self.gaussian_noise(seq2, 0.1)
@@ -141,9 +171,13 @@ class ChromosomeDataset(Dataset):
         return len(self.intervals)
 
     def gaussian_noise(self, inputs, std = 1):
-        noise = np.random.randn(*inputs.shape) * std
-        outputs = inputs + noise
-        return outputs
+        # float32 normals from a generator seeded off numpy's global state, so
+        # per-worker seeding (Lightning's seed_everything(workers=True)) still
+        # makes runs reproducible; ~4x faster than float64 np.random.randn.
+        rng = np.random.default_rng(np.random.randint(2 ** 31))
+        noise = rng.standard_normal(np.shape(inputs), dtype=np.float32)
+        noise *= std
+        return inputs + noise
 
     def build_strand_pair_map(self, feature_list):
         strand_groups = {}
@@ -226,11 +260,7 @@ class ChromosomeDataset(Dataset):
         '''
         r_bool = np.random.rand(1)
         if r_bool < chance:
-            seq_comp = np.concatenate([seq[:, 1:2],
-                                       seq[:, 0:1],
-                                       seq[:, 3:4],
-                                       seq[:, 2:3],
-                                       seq[:, 4:5]], axis = 1)
+            seq_comp = seq[:, [1, 0, 3, 2, 4]]     # a<->t, c<->g, n stays (one copy, not five)
         else:
             seq_comp = seq
         return seq_comp
@@ -250,26 +280,29 @@ class ChromosomeDataset(Dataset):
             # Placeholder so the batch still collates; the trainer masks it out.
             mat = np.zeros((self.image_scale, self.image_scale))
         elif self.predict_hic:
-            mat = self.mat.get(start, res=self.res)
-            mat = resize(mat, (self.image_scale, self.image_scale), anti_aliasing=True, preserve_range=True)
+            if self.hierarchical_targets:
+                mat = aligned_hic(self.mat, start, end, self.res, self.image_scale)
+            else:
+                mat = self.mat.get(start, res=self.res)
+                mat = resize(mat, (self.image_scale, self.image_scale), anti_aliasing=True, preserve_range=True)
             if self.hic_log_transform:
                 mat = np.log(mat + 1)
         # Target 1D track processing
         loaded_paths = [item.path for item in self.genomic_features]
         target_1d_tracks_out = []
         if self.predict_1d:
-             # Target 1D tracks also correspond to the input window [start, end]
-             target_1d_tracks = []  # re-use already loaded tracks
-             for item in self.target_tracks:
+            for item in self.target_tracks:
                 if item.path in loaded_paths:
-                    target_1d_tracks.append(features[loaded_paths.index(item.path)])
+                    track = features[loaded_paths.index(item.path)]
                 else:
-                    target_1d_tracks.append(item.get(self.chr_name, start, end))
-             # Ensure target tracks have the expected length (padding if necessary)
-             for track in target_1d_tracks:
-                  bin_size = int(len(track) / self.target_1d_len)
-                  resized_track = track.reshape(-1, bin_size).mean(axis=1)
-                  target_1d_tracks_out.append(resized_track)
+                    track = item.get(self.chr_name, start, end)
+                # Average linear signal within the exact genomic bins. Leave
+                # missing-track placeholders and the shared input array intact.
+                logged = self.hierarchical_targets and item.track_present and item.norm == 'log'
+                if logged:
+                    track = np.expm1(track)
+                pooled = track.reshape(self.target_1d_len, -1).mean(axis=1)
+                target_1d_tracks_out.append(np.log1p(pooled) if logged else pooled)
         return seq, features, mat, target_1d_tracks_out
 
     def get_active_intervals(self):
@@ -306,7 +339,8 @@ class ChromosomeDataset(Dataset):
         '''
         All unit are in basepairs
         '''
-        offset = random.choice(range(end - start - target_size))
+        step = self.res if self.hierarchical_targets and self.predict_hic else 1
+        offset = random.choice(range(0, end - start - target_size, step))
         return start + offset , start + offset + target_size
 
     def shift_fix(self, target_size, start, end):

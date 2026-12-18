@@ -14,16 +14,15 @@ import lightning.pytorch.callbacks as callbacks
 from lightning.pytorch.callbacks import Callback
 from lightning.pytorch.loggers.wandb import WandbLogger
 from lightning.pytorch.utilities import grad_norm
-from skimage.transform import resize
+from cshark.data.chromosome_dataset import aligned_hic
 
 import cshark.model.corigami_models as corigami_models
 from cshark.data import genome_dataset
+from cshark.model.blocks import load_for_finetuning
+from cshark.inference.utils.model_utils import _extract_main_model_state_dict
 import cshark.inference.utils.inference_utils as infer
 from cshark.inference.utils import plot_utils 
 import cshark.data.data_feature as data_feature
-
-from enformer_pytorch import from_pretrained
-from enformer_pytorch.modeling_enformer import poisson_loss
 
 ENFORMER_CONTEXT_LENGTH = 196_608
 ENFORMER_TARGET_LEN = 896 * 128  # 114,688 bp
@@ -129,8 +128,7 @@ class VizCallback(Callback):
                 hic_path = f'{self.data_root}/{self.assembly}/{celltype}/hic_matrix/{chr_name}.npz'
                 if pl_module.hparams.predict_hic and os.path.isfile(hic_path):
                     hic = data_feature.HiCFeature(path = hic_path)
-                    mat = hic.get(start, res=self.resolution)
-                    mat = resize(mat, (self.image_scale, self.image_scale), anti_aliasing=True, preserve_range=True)
+                    mat = aligned_hic(hic, start, start + pl_module.window, self.resolution, self.image_scale)
                     os.makedirs(os.path.join(self.out_dir, locus), exist_ok=True)
                     plot = plot_utils.MatrixPlot(os.path.join(self.out_dir, locus), mat, 'ground_truth', celltype, 
                                         chr_name, start, res=self.resolution)
@@ -253,13 +251,15 @@ class VizCallback(Callback):
                 # visualize rad21 prediction from inner_model (only when the
                 # layer-2 RAD21 predictor exists, i.e. rad21 is an input feature)
                 if getattr(pl_module, 'use_rad21', False) and pl_module.input_pred_model is not None:
-                    inputs_without_rad21 = torch.cat([inputs[:, :, :5 + pl_module.hparams.input_features.index('rad21')],
-                                                        inputs[:, :, 5 + pl_module.hparams.input_features.index('rad21') + 1:]], dim=2)
-                    hierarchical_outputs = pl_module.input_pred_model(inputs_without_rad21)
+                    rad_channel = pl_module.sequence_channels + pl_module.rad21_idx
+                    inputs_without_rad21 = torch.cat([inputs[:, :, :rad_channel],
+                                                      inputs[:, :, rad_channel + 1:]], dim=2)
+                    hierarchical_outputs = pl_module.input_pred_model(inputs_without_rad21, conditioning_vec=condition_vec)
                     pred_1d_inputs = hierarchical_outputs.get('1d')
-                    track_pred = pred_1d_inputs[:, :, 0].detach().cpu().numpy().squeeze()
-                    if pl_module.hparams.bigwig_log_transform:
-                        track_pred = np.exp(track_pred) - 1  # inverse log transformation
+                    track_pred = pred_1d_inputs[:, :, 0].detach()
+                    if pl_module.hparams.bigwig_log_transform or pl_module.poisson_targets:
+                        track_pred = pl_module.out_linear(track_pred)  # back to linear signal
+                    track_pred = track_pred.float().cpu().numpy().squeeze()
                     os.makedirs(os.path.join(self.out_dir, locus, celltype, '1d_tracks'), exist_ok=True)
                     # visualize 1D tracks as shaded plots compared to ground truth
                     fig, axs = plt.subplots(2, 1, figsize=(10, 4))
@@ -269,12 +269,10 @@ class VizCallback(Callback):
                     axs[0].set_title('Predicted Rad21 Input Feature')
                     axs[0].set_xticks([])
                     # get ground truth rad21 from inputs
-                    rad21_idx = pl_module.hparams.input_features.index('rad21')
-                    gt_track = measured_inputs[:, :, 5 + rad21_idx].clone().detach().cpu().numpy()
-                    bin_size = int(len(track_pred) / pl_module.hparams.target_1d_size)
-                    gt_track = gt_track.reshape(-1, bin_size).mean(axis=1)
+                    gt_track = pl_module.pool_track_targets(measured_inputs[:, :, rad_channel], len(track_pred))
                     if pl_module.hparams.bigwig_log_transform:
-                        gt_track = np.exp(gt_track) - 1  # inverse log transformation
+                        gt_track = torch.expm1(gt_track)
+                    gt_track = gt_track[0].detach().cpu().numpy()
                     axs[1].plot(gt_track, color=colors[1])
                     axs[1].fill_between(range(len(gt_track)), gt_track, color=colors[1], alpha=0.5)
                     axs[1].set_title('Ground Truth Rad21 Input Feature')
@@ -292,7 +290,10 @@ class VizCallback(Callback):
                 # Layer 3 now predicts the --target-features 1D tracks alongside
                 # Hi-C; visualize them when present.
                 if pl_module.hparams.output_features is not None and outputs.get('1d') is not None:
-                    pred_1d_tracks = outputs.get('1d')[0].permute(1, 0).detach().cpu().numpy()
+                    pred_1d_tracks = outputs.get('1d')[0].permute(1, 0).detach()
+                    if pl_module.poisson_targets:   # log rate -> log1p, which the plotting below expects
+                        pred_1d_tracks = pl_module.out_log1p(pred_1d_tracks)
+                    pred_1d_tracks = pred_1d_tracks.float().cpu().numpy()
                     os.makedirs(os.path.join(self.out_dir, locus, celltype, '1d_tracks'), exist_ok=True)
                     # visualize 1D tracks as shaded plots
                     fig, axs = plt.subplots(len(pred_1d_tracks), 1, figsize=(10, len(pred_1d_tracks) * 2))
@@ -316,6 +317,8 @@ class VizCallback(Callback):
                     except Exception as e:
                         print(e)
 
+                if getattr(pl_module, 'enformer', None) is None:
+                    continue
                 # predict tracks using enformer for comparison (viz_head_group above).
                 enformer_pred_tracks = pl_module.enformer_predict_1d(inputs, head_group=viz_head_group)
                 enformer_pred_tracks = enformer_pred_tracks[0].permute(1, 0).detach().cpu().numpy()
@@ -343,19 +346,17 @@ class VizCallback(Callback):
                 # predict Hi-C using enformer predictions of 1D tracks
                 if pl_module.hparams.predict_hic:
                     inputs_with_enformer_tracks = inputs.clone()
-                    # replace each Enformer-predicted track with its prediction (rad21 untouched)
+                    # Recompute all downstream intermediates from the new layer 1 tracks.
                     for enf_i, track_name in enumerate(pl_module.enformer_tracks):
                         feat_idx = pl_module.hparams.input_features.index(track_name)
-                        inputs_with_enformer_tracks[:, :, 5 + feat_idx] = torch.log1p(
+                        inputs_with_enformer_tracks[:, :, pl_module.sequence_channels + feat_idx] = torch.log1p(
                             torch.tensor(enformer_pred_tracks[enf_i]).to(inputs.device)
                         ).unsqueeze(0)
                     with torch.no_grad():
-                        if pl_module.hparams.conditioning_vec is not None:
-                            condition_vec_str = pl_module.hparams.conditioning_vec[self.celltypes.index(celltype)]
-                            condition_vec = torch.tensor([float(x) for x in condition_vec_str.split(',')]).unsqueeze(0).to(inputs.device)
-                            enformer_hic_output = pl_module.model(inputs_with_enformer_tracks, condition_vec)
-                        else:
-                            enformer_hic_output = pl_module.model(inputs_with_enformer_tracks)
+                        if pl_module.use_rad21:
+                            inputs_with_enformer_tracks[:, :, pl_module.sequence_channels + pl_module.rad21_idx] = (
+                                pl_module.predict_rad21_full(inputs_with_enformer_tracks, condition_vec))
+                        enformer_hic_output = pl_module(inputs_with_enformer_tracks, conditioning_vec=condition_vec)
                     enformer_hic_pred = enformer_hic_output.get('hic')[0].detach().cpu().numpy()
                     enformer_hic_pred = (enformer_hic_pred + enformer_hic_pred.T) * 0.5
                     os.makedirs(os.path.join(self.out_dir, locus), exist_ok=True)
@@ -375,11 +376,6 @@ class VizCallback(Callback):
 def main():
     args = init_parser()
     init_training(args)
-    if args.use_wandb:
-        wandb.init(project='', entity='',
-                config=args.__dict__)
-        #wandb.watch(model, log_freq=2000)
-        config = wandb.config
 
 def init_parser(return_parser=False, parser=None, extend=None):
   """Build the trainer CLI.
@@ -407,12 +403,26 @@ def init_parser(return_parser=False, parser=None, extend=None):
                         help='Genome assembly for other assembly of double stranded training data')
   parser.add_argument('--alt-assemblies', dest='alt_assemblies', default=None, nargs='+',
                         help='Other genome assemblies for multi-assembly training (should match the celltype names)')
+  parser.add_argument('--celltype-assemblies', dest='celltype_assemblies', default=None, nargs='+',
+                        metavar='CELLTYPE=ASSEMBLY',
+                        help='Cross-species training (--layer2-only): read these celltypes '
+                             '(training or held-out) '
+                             'from <data-root>/<ASSEMBLY>/<CELLTYPE>, with that assembly\'s chromosomes, '
+                             'dna_sequence and centrotelo.bed, e.g. mESC=mm10. Others use --assembly. The '
+                             'train/val/test split is by name in every assembly (chr10 val, chr15 test).')
   # list of celltypes
   parser.add_argument('--celltypes', dest='dataset_celltypes', default=['alpha', 'beta'], nargs='+',
                         help='Cell types to train on')
 
   parser.add_argument('--conditions', dest='conditioning_vec', default=None, nargs='+',
                         help='Conditioning vector values for each cell type')
+  parser.add_argument('--train-epoch-fraction', dest='train_epoch_fraction', type=float, default=None,
+                      help='Fraction of the training batches that makes one epoch (a fresh random subset '
+                           'each epoch).')
+  parser.add_argument('--val-every', dest='val_every', type=int, default=1,
+                      help='Validate (checkpoints, early stopping, figures) every N epochs.')
+  parser.add_argument('--no-viz', dest='viz', action='store_false',
+                      help='No per-epoch locus figures.')
 
   # Model parameters
   parser.add_argument('--model-type', dest='model_type', default='MultiTaskConvTransModel',
@@ -433,6 +443,8 @@ def init_parser(return_parser=False, parser=None, extend=None):
   parser.add_argument('--num-gpu', dest='trainer_num_gpu', default=4,
                         type=int,
                         help='Number of GPUs to use')
+  parser.add_argument('--run-name', dest='run_name', default=None,
+                        help='wandb run name (default: wandb picks one)')
   parser.add_argument('--use-wandb', dest='use_wandb',
                         action='store_true',
                         help='Track project on wandb')
@@ -458,7 +470,7 @@ def init_parser(return_parser=False, parser=None, extend=None):
                       help='Resolution (bp) of output Hi-C matrix')
   parser.add_argument('--matrix-size', dest='mat_size', type=int, default=256,
                       help='Size of output Hi-C matrix')
-  parser.add_argument('--target-feature-size', dest='target_1d_size', type=int, default=8192,
+  parser.add_argument('--target-feature-size', dest='target_1d_size', type=int, default=65536,  # 32bp resolution default
                       help='Size of output 1d track')
   parser.add_argument('--latent-dim', dest='model_latent_dim', type=int, default=256,
                       help='Latent dimension size (mid_hidden)')
@@ -607,11 +619,51 @@ def init_parser(return_parser=False, parser=None, extend=None):
                            '--target-features is ignored. --input-features must include rad21, and every '
                            'celltype needs every input bigwig. Optimised at --rad21-lr; the checkpoint '
                            'loads with load_hierarchical_rad21_predictor.')
-  parser.add_argument('--layer2-no-seq', dest='layer2_no_seq', action='store_true',
-                      help='Drop the DNA sequence from the layer-2 RAD21 predictor input: it sees only the '
-                           'non-rad21 tracks. Applies wherever layer 2 is built (with or without '
-                           '--layer2-only). Not compatible with --no-recon.')
 
+  parser.add_argument('--limit-batches', dest='limit_batches', type=int, default=None,
+                      help='Batch limit per loader for smoke tests.')
+  parser.add_argument('--layer2-clean-target', dest='layer2_clean_target', action='store_true', default=True,
+                      help='Kept for compatibility. Hierarchical supervision is always noise-free.')
+  parser.add_argument('--checkpoint-metric', dest='checkpoint_metric', default='val_loss',
+                      help='Logged metric for checkpoint selection and early stopping (maximised when its name '
+                           'contains "corr", else minimised). val_loss follows --target-loss, so it is not '
+                           'comparable across losses: for --layer2-only use val_corr_1d_first_layer_rad21 or '
+                           'val_mse_log1p_rad21; for Hi-C runs val_hic_corr. Never a gen_* / heldout_* metric -- '
+                           'those are the held-out evaluation.')
+  parser.add_argument('--heldout-celltypes', dest='heldout_celltypes', nargs='+', default=None,
+                      help='--layer2-only: celltypes never trained on, scored on the val chromosome (chr10) '
+                           'in their own validation dataloaders and logged as heldout_<celltype>_* -- '
+                           'cross-celltype generalization. Not in --celltypes. val_loss (checkpoint '
+                           'selection) stays on the training celltypes.')
+
+  # --- DNA sequence in layers 2 and 3 ----------------------------------------
+  # Both encoders default to tracks alone. Retain the existing sequence
+  # channels in the batch for layer 1 and for explicit sequence branches.
+  g = parser.add_mutually_exclusive_group()
+  g.add_argument('--layer2-no-seq', dest='layer2_no_seq', action='store_true', default=None,
+                 help='Layer 2 (RAD21) sees only the non-rad21 tracks, no DNA sequence (default).')
+  g.add_argument('--layer2-seq', dest='layer2_no_seq', action='store_false',
+                 help='Give layer 2 the DNA sequence as well.')
+  g = parser.add_mutually_exclusive_group()
+  g.add_argument('--layer3-no-seq', dest='layer3_no_seq', action='store_true', default=None,
+                 help='Layer 3 (Hi-C / 1D) sees only input tracks, no DNA sequence (default).')
+  g.add_argument('--layer3-seq', dest='layer3_no_seq', action='store_false',
+                 help='Give layer 3 the DNA sequence as well.')
+
+  # --- 1D target loss ----------------------------------------------------------
+  # mse_log1p: MSE between the raw output and the log1p target (the original
+  #   behaviour; the raw output IS the log1p prediction).  Its expm1 estimates the
+  #   geometric, not the arithmetic, mean, so peak heights come out low.
+  # poisson: Poisson NLL on the linear target with a log link (the raw output is
+  #   the log rate; prediction = exp(raw), log1p prediction = softplus(raw)) --
+  #   unbiased in linear space, and how Enformer was trained.  Its weighting
+  #   depends on the signal's units, so it suits background-normalised tracks
+  #   (background ~= 1 in every experiment).  Saved in the hparams; loaders read it.
+  parser.add_argument('--target-loss', dest='target_loss', choices=['mse_log1p', 'poisson'], default='poisson',
+                      help='Loss of the layer-2 (RAD21) and layer-3 1D heads. Default poisson (layer-2 foundation ablation, 2026-11-09: same ranking/cell-specificity as mse_log1p, peak heights 0.87 vs 0.80 of measured). Checkpoints saved before this default keep their own target_loss (absent = mse_log1p).')
+  parser.add_argument('--enformer-loss', dest='enformer_loss', choices=['mse_log1p', 'poisson'],
+                      default='mse_log1p',
+                      help='Loss of the layer-1 Enformer fine-tuning (its heads output linear signal either way).')
 
   # Hooks for downstream trainers: add their arguments to THIS parser (so the
   # whole CLI stays in one place) and, when they drive parsing themselves, hand
@@ -623,6 +675,54 @@ def init_parser(return_parser=False, parser=None, extend=None):
 
   args = parser.parse_args(args=None if sys.argv[1:] else ['--help'])
   return finalize_args(args)
+
+
+def checkpoint_layer3_uses_seq(path):
+    """Whether the layer-3 (``model.*``) weights in ``path`` have a sequence branch."""
+    sd = torch.load(path, map_location='cpu', weights_only=False)['state_dict']
+    return any(k in sd for k in ('model.encoder.conv_start_seq.0.weight', 'encoder.conv_start_seq.0.weight'))
+
+
+def resolve_seq_flags(args):
+    """Fill in unset --layer{2,3}-no-seq (see the parser) and reject impossible ones."""
+    n_tracks = {'layer2': len(args.input_features) - 1, 'layer3': len(args.input_features)}
+    for layer in ('layer2', 'layer3'):
+        key = f'{layer}_no_seq'
+        value = getattr(args, key, None)
+        if value is None:
+            value, why = True, None
+            if layer == 'layer3' and getattr(args, 'model_path', None):
+                value = not checkpoint_layer3_uses_seq(args.model_path)
+                print(f'[hierarchical] Matching layer 3 DNA input to --checkpoint {args.model_path}.')
+            if value and not args.recon_1d:
+                value, why = False, '--no-recon predicts the 1D tracks from the sequence features'
+            if value and n_tracks[layer] < 1:
+                value, why = False, 'there are no input tracks to encode without it'
+            if why and not value:
+                print(f'[hierarchical] {layer} keeps the DNA sequence: {why}.')
+        elif value and not args.recon_1d:
+            raise ValueError(f'--{layer}-no-seq is not compatible with --no-recon ({layer} would predict '
+                             f'from sequence features it no longer has).')
+        elif value and n_tracks[layer] < 1:
+            raise ValueError(f'--{layer}-no-seq leaves {layer} with no input to encode.')
+        setattr(args, key, bool(value))
+        if not (args.layer1_finetune or args.layer2_only):
+            print(f'[hierarchical] {layer} DNA sequence input: {"off" if value else "on"}')
+
+
+def celltype_assembly(args, celltype):
+    """Assembly ``celltype`` is read from: its --celltype-assemblies entry, else --assembly."""
+    return (getattr(args, 'celltype_assemblies', None) or {}).get(celltype, args.dataset_assembly)
+
+
+def condition_string(args, celltype):
+  """The 'v1,v2,..' conditioning vector of ``celltype`` (training or --heldout-celltypes)."""
+  table = getattr(args, 'condition_table', None)
+  if table:
+      return table[celltype]
+  if celltype not in args.dataset_celltypes:
+      raise ValueError(f'no --conditions entry for held-out celltype {celltype}.')
+  return args.conditioning_vec[args.dataset_celltypes.index(celltype)]
 
 
 def finalize_args(args):
@@ -680,9 +780,7 @@ def finalize_args(args):
           raise ValueError('--layer1-finetune needs at least one layer-1 track: pass '
                            '--input-features (or --enformer-tracks), e.g. --input-features atac.')
 
-  if getattr(args, 'layer2_no_seq', False) and not args.recon_1d:
-      raise ValueError('--layer2-no-seq is not compatible with --no-recon (layer 2 would predict '
-                       'from sequence features it no longer has).')
+  resolve_seq_flags(args)
   if getattr(args, 'layer2_only', False):
       if getattr(args, 'layer1_finetune', False):
           raise ValueError('--layer2-only and --layer1-finetune are mutually exclusive.')
@@ -693,12 +791,33 @@ def finalize_args(args):
           raise ValueError('--layer2-only --layer2-no-seq needs at least one non-rad21 input track.')
       if args.eval_celltypes:
           raise ValueError('--layer2-only does not support --eval-celltypes/--eval-tracks.')
+      clash = set(getattr(args, 'heldout_celltypes', None) or []) & set(args.dataset_celltypes)
+      if clash:
+          raise ValueError(f'--heldout-celltypes must not also be in --celltypes: {sorted(clash)}')
       # Layer 2 alone: no Hi-C stage and no layer-3 1D targets to load.
       if args.output_features:
           print(f'[layer2] --layer2-only: ignoring --target-features {args.output_features}.')
       args.predict_hic = False
       args.output_features = None
-
+  if getattr(args, 'celltype_assemblies', None):
+      if not args.layer2_only:
+          raise ValueError('--celltype-assemblies requires --layer2-only.')
+      if args.alt_assemblies is not None or args.dataset_assembly2 is not None:
+          raise ValueError('--celltype-assemblies cannot be combined with --alt-assemblies/--assembly2.')
+      parsed = dict(args.celltype_assemblies) if isinstance(args.celltype_assemblies, dict) else {}
+      for item in ([] if isinstance(args.celltype_assemblies, dict) else args.celltype_assemblies):
+          cell, sep, asm = item.partition('=')
+          if not sep or not cell or not asm:
+              raise ValueError(f'--celltype-assemblies expects CELLTYPE=ASSEMBLY, got {item!r}.')
+          parsed[cell] = asm
+      known = set(args.dataset_celltypes) | set(getattr(args, 'heldout_celltypes', None) or [])
+      unused = sorted(set(parsed) - known)
+      if unused:
+          raise ValueError(f'--celltype-assemblies names celltypes in neither --celltypes nor '
+                           f'--heldout-celltypes: {unused}')
+      args.celltype_assemblies = parsed
+  if getattr(args, 'heldout_celltypes', None) and not getattr(args, 'layer2_only', False):
+      raise ValueError('--heldout-celltypes is only supported with --layer2-only.')
   # --- Layer 1 head grouping ------------------------------------------------
   # Resolve --enformer-split-heads-by-celltype / --enformer-head-groups into two
   # derived hparams that the module and any downstream loader can rely on:
@@ -731,22 +850,29 @@ def finalize_args(args):
                 f'single group {names!r}; this is equivalent to the shared-head default.')
   return args
 
+def selection_callbacks(args):
+    """(EarlyStopping, ModelCheckpoint) on --checkpoint-metric."""
+    metric = getattr(args, 'checkpoint_metric', None) or 'val_loss'
+    if metric.startswith(('gen_', 'heldout_')):
+        raise ValueError(f'--checkpoint-metric {metric} is a held-out evaluation metric; selecting on it '
+                         f'would leak the evaluation into the checkpoint choice.')
+    mode = 'max' if 'corr' in metric else 'min'
+    early = callbacks.EarlyStopping(monitor=metric, min_delta=0.0, patience=args.trainer_patience,
+                                    verbose=False, mode=mode)
+    ckpt = callbacks.ModelCheckpoint(dirpath=f'{args.run_save_path}/models',
+                                     filename='{epoch}-{' + metric + ':.4f}',
+                                     save_top_k=args.trainer_save_top_n, monitor=metric, mode=mode,
+                                     save_last=True)
+    return early, ckpt
+
+
 def init_training(args):
     if getattr(args, 'layer1_finetune', False):
         return init_layer1_training(args)
     if getattr(args, 'layer2_only', False):
         return init_layer2_training(args)
 
-    # Early_stopping
-    early_stop_callback = callbacks.EarlyStopping(monitor='val_loss', 
-                                        min_delta=0.00, 
-                                        patience=args.trainer_patience,
-                                        verbose=False,
-                                        mode="min")
-    # Checkpoints
-    checkpoint_callback = callbacks.ModelCheckpoint(dirpath=f'{args.run_save_path}/models',
-                                        save_top_k=args.trainer_save_top_n, 
-                                        monitor='val_loss')
+    early_stop_callback, checkpoint_callback = selection_callbacks(args)
 
     # LR monitor
     lr_monitor = callbacks.LearningRateMonitor(logging_interval='epoch')
@@ -759,27 +885,29 @@ def init_training(args):
     pl.seed_everything(args.run_seed, workers=True)
     pl_module = TrainModule(args)
     if args.use_wandb:
-        wandb_logger = WandbLogger(project='c.shark')
+        wandb_logger = WandbLogger(project='c.shark', name=getattr(args, 'run_name', None))
         wandb_logger.watch(pl_module.model)
-    pl_trainer = pl.Trainer(strategy='ddp_find_unused_parameters_true',
-                            precision='bf16-mixed',
+    cbs = [early_stop_callback, checkpoint_callback, lr_monitor]
+    if args.viz:
+        cbs.insert(0, VizCallback(data_root=args.dataset_data_root, celltypes=args.dataset_celltypes,
+                                 assembly=args.dataset_assembly, image_scale=args.mat_size,
+                                 resolution=args.resolution, assembly2=args.dataset_assembly2))
+    pl_trainer = pl.Trainer(strategy='ddp_find_unused_parameters_true' if args.trainer_num_gpu > 1 else 'auto',
+                            precision='bf16-mixed' if torch.cuda.is_available() else '32-true',
                             accelerator="gpu" if torch.cuda.is_available() else "cpu", devices=args.trainer_num_gpu,
                             gradient_clip_val=1,
                             logger = wandb_logger if args.use_wandb else None,
-                            callbacks = [VizCallback(data_root=args.dataset_data_root,
-                                                     celltypes=args.dataset_celltypes,  
-                                                     assembly=args.dataset_assembly,
-                                                     image_scale=args.mat_size,
-                                                     resolution=args.resolution,
-                                                     assembly2=args.dataset_assembly2,),
-                                         early_stop_callback,
-                                         checkpoint_callback,
-                                         lr_monitor],
+                            default_root_dir=args.run_save_path,
+                            callbacks=cbs,
+                            limit_train_batches=args.limit_batches or args.train_epoch_fraction,
+                            limit_val_batches=args.limit_batches,
+                            limit_test_batches=args.limit_batches,
+                            num_sanity_val_steps=0 if args.limit_batches else 2,
+                            check_val_every_n_epoch=args.val_every,
                             max_epochs = args.trainer_max_epochs
                             )
     trainloader = pl_module.get_dataloader(args, 'train')
     valloader = pl_module.get_dataloader(args, 'val')
-    testloader = pl_module.get_dataloader(args, 'test')
 
     # for test_batch_i in range(1):
     #     # load a batch and visualize it for debugging
@@ -841,6 +969,7 @@ def init_training(args):
     #         plt.close()
 
     pl_trainer.fit(pl_module, train_dataloaders=trainloader, val_dataloaders=valloader)
+    return pl_trainer
 
     
 
@@ -869,8 +998,8 @@ class TrainModule(pl.LightningModule):
         # whatever tracks are present and they feed straight into the Hi-C model.
         self.use_rad21 = 'rad21' in self.hparams.input_features
         self.rad21_idx = self.hparams.input_features.index('rad21') if self.use_rad21 else None
-        # Absolute channel indices (5 sequence channels precede the 1D tracks).
-        self.enformer_gt_channels = [5 + self.hparams.input_features.index(t)
+        # Each haplotype contributes five sequence channels before the tracks.
+        self.enformer_gt_channels = [self.sequence_channels + self.hparams.input_features.index(t)
                                      for t in self.enformer_tracks]
         self.enformer_input_idx = [self.hparams.input_features.index(t)
                                    for t in self.enformer_tracks]
@@ -1036,6 +1165,7 @@ class TrainModule(pl.LightningModule):
     def get_hESC_wrapper(self, target_tracks=['ctcf', 'atac'], load_pretrained=False,
                          finetune_blocks=1, num_head_groups=1):
         # Load the pre-trained model
+        from enformer_pytorch import from_pretrained
         enformer = from_pretrained('EleutherAI/enformer-official-rough',
                            use_tf_gamma=True)
         self.freeze_all_but_last_n_layers_(enformer, n=finetune_blocks)  # Fine-tune trailing blocks
@@ -1266,68 +1396,70 @@ class TrainModule(pl.LightningModule):
         return feats, idx
 
     def get_model(self, args):
-        model_name =  args.model_type
-        ModelClass = getattr(corigami_models, model_name)
-        num_input_features = 0
-        num_input_features = len(self.hparams.input_features)
-
-        num_target_tracks = 0
-        if self.predict_1d:
-            num_target_tracks = len(self.layer3_1d_targets()[0])
-        print(f'Number of input genomic features: {num_input_features}')
-        print(f'Number of target 1D tracks: {num_target_tracks}')
-
-        # Instantiate the model. Layer 3 (the Hi-C model) respects --target-features:
-        # when output features are requested it also reconstructs/predicts those 1D
-        # tracks alongside Hi-C, exactly like the standard 8-track architecture.
-        model = ModelClass(
-            num_genomic_features=num_input_features, # Input features
-            num_target_tracks=num_target_tracks,
-            conditioning_vec_size=len(self.hparams.conditioning_vec[0].split(',')) if self.hparams.conditioning_vec is not None else None,
-            mid_hidden=self.hparams.model_latent_dim,
-            predict_hic=self.hparams.predict_hic,
-            diploid=args.dataset_assembly2 is not None,
-            predict_1d=self.predict_1d,
-            target_mat_size=args.mat_size,
-            target_1d_length=args.target_1d_size,
-            recon_1d=args.recon_1d,
-            seq_filter_size=args.seq_filter_size,
-            activation_1d=None
-        )
+        n_targets = len(self.layer3_1d_targets()[0]) if self.predict_1d else 0
+        model = corigami_models.build_hierarchical_model(
+            self.hparams, 3, len(self.hparams.input_features), n_targets)
         if args.model_path is not None:
-            checkpoint = torch.load(args.model_path, map_location='cuda' if torch.cuda.is_available() else 'cpu')
-            model_weights = checkpoint['state_dict']
-
-            # Edit keys
-            for key in list(model_weights):
-                model_weights[key.replace('model.', '')] = model_weights.pop(key)
-            model.load_state_dict(model_weights)
+            checkpoint = torch.load(args.model_path, map_location='cpu', weights_only=False)
+            load_for_finetuning(model, _extract_main_model_state_dict(checkpoint['state_dict']))
         return model
 
     def get_layer2_model(self, args):
-        """Layer 2: predicts rad21 from seq + every other input track (or, with
-        --layer2-no-seq, from the other tracks alone)."""
-        ModelClass = getattr(corigami_models, args.model_type)
-        return ModelClass(
-            num_genomic_features=len(self.hparams.input_features) - 1, # Input features minus rad21
-            num_target_tracks=1,    # Target 1D tracks
-            conditioning_vec_size=len(self.hparams.conditioning_vec[0].split(',')) if self.hparams.conditioning_vec is not None else None,
-            mid_hidden=self.hparams.model_latent_dim,
-            predict_hic=False,
-            diploid=args.dataset_assembly2 is not None,
-            predict_1d=True,  # layer 2 always predicts the rad21 track; matches the
-                              # inference RAD21 loader (load_hierarchical_rad21_predictor)
-            target_mat_size=args.mat_size,
-            target_1d_length=args.target_1d_size,
-            recon_1d=args.recon_1d,
-            seq_filter_size=args.seq_filter_size,
-            activation_1d=None,
-            # The input keeps its sequence channels either way; the model drops them.
-            use_seq=not getattr(self.hparams, 'layer2_no_seq', False),
-        )
+        return corigami_models.build_hierarchical_model(
+            self.hparams, 2, len(self.hparams.input_features) - 1, 1)
 
     def forward(self, x, conditioning_vec=None):
         return self.model(x, conditioning_vec=conditioning_vec)
+
+    # ------------------------------------------------------------------
+    # 1D head outputs (layers 2 and 3) under --target-loss
+    # ------------------------------------------------------------------
+    @property
+    def poisson_targets(self):
+        return getattr(self.hparams, 'target_loss', 'mse_log1p') == 'poisson'
+
+    def out_log1p(self, raw):
+        """Raw 1D head output -> log1p signal, the space the input tracks live in."""
+        return F.softplus(raw.float()) if self.poisson_targets else raw
+
+    def out_linear(self, raw):
+        """Raw 1D head output -> linear signal."""
+        if self.poisson_targets:
+            return torch.exp(raw.float().clamp(max=30.0))
+        return torch.clamp(torch.expm1(raw), min=0)
+
+    def loss_1d_mask(self, target_log1p, measured):
+        """Bins of layer 3's 1D targets that count in its loss: samples that have
+        the track, and -- under mse_log1p, as before -- only non-zero bins.  A
+        Poisson loss must also see the zeros (they are what pins the background
+        rate down), so there only all-zero windows (centromere/telomere gaps)
+        are skipped."""
+        if self.poisson_targets:
+            keep = (target_log1p != 0).any(1, keepdim=True).expand_as(target_log1p)
+        else:
+            keep = target_log1p != 0
+        return keep & measured[:, None, :]
+
+    def loss_1d(self, raw, target_log1p):
+        """Elementwise --target-loss of a raw 1D head output; targets arrive as log1p."""
+        if self.poisson_targets:
+            target = torch.clamp(torch.expm1(target_log1p.float()), min=0)
+            return F.poisson_nll_loss(raw.float().clamp(max=30.0), target, log_input=True, full=False,
+                                      reduction='none')
+        return F.mse_loss(raw, target_log1p, reduction='none')
+
+    @property
+    def sequence_channels(self):
+        return 10 if self.hparams.get('dataset_assembly2') is not None else 5
+
+    def pool_track_targets(self, tracks, bins):
+        """Mean signal in each output bin for (B, bp) or (B, bp, tracks)."""
+        if tracks.shape[1] % bins:
+            raise ValueError(f'{tracks.shape[1]} bp cannot be divided into {bins} equal bins')
+        logged = self.hparams.get('bigwig_log_transform', True)
+        signal = torch.expm1(tracks.float()) if logged else tracks.float()
+        means = signal.unflatten(1, (bins, -1)).mean(dim=2)
+        return torch.log1p(means) if logged else means
 
     def proc_batch(self, batch):
         """Unpack a batch into ``(inputs, mat, target_1d_tracks, condition_vec, celltype_idx)``.
@@ -1341,26 +1473,10 @@ class TrainModule(pl.LightningModule):
         batch = list(batch)
         availability = batch.pop() if self.batch_has_availability else None
         celltype_idx = batch.pop() if self.emit_celltype_index else None
-        batch = tuple(batch)  # condition_vec, if present, is now last again
-
-        target_1d_tracks = None
-        if self.hparams.conditioning_vec is not None:
-            if self.predict_1d:
-                seq, features, mat, target_1d_tracks, start, end, chr_name, chr_idx, condition_vec = batch
-            else:
-                seq, features, mat, start, end, chr_name, chr_idx, condition_vec = batch
-        else:
-            condition_vec = None
-            if self.hparams.predict_hic:
-                if self.predict_1d:
-                    seq, features, mat, target_1d_tracks, start, end, chr_name, chr_idx = batch
-                else:
-                    seq, features, mat, start, end, chr_name, chr_idx = batch
-            else:
-                if self.predict_1d:
-                    seq, features, target_1d_tracks, start, end, chr_name, chr_idx = batch
-                else:
-                    seq, features, start, end, chr_name, chr_idx = batch
+        condition_vec = batch.pop() if self.hparams.conditioning_vec is not None else None
+        seq, features = batch[:2]
+        mat = batch[2] if self.hparams.predict_hic else None
+        target_1d_tracks = batch[2 + int(self.hparams.predict_hic)] if self.predict_1d else None
         if len(features) > 0:
             features = torch.cat([feat.unsqueeze(2) for feat in features], dim = 2)
             inputs = torch.cat([seq, features], dim = 2)
@@ -1374,10 +1490,8 @@ class TrainModule(pl.LightningModule):
             # that needs the channel fills it from the hierarchy.
             present = self._split_flags(self._availability_flags(availability, inputs))['input']
             inputs[:, :, -n_in:] = inputs[:, :, -n_in:] * present[:, None, :].to(inputs.dtype)
-        if self.hparams.predict_hic:
+        if mat is not None:
             mat = mat.float()
-        else:
-            mat = None
         if target_1d_tracks is not None:
             target_1d_tracks = torch.stack(target_1d_tracks, dim = 2)
         target_1d_tracks = target_1d_tracks.float() if target_1d_tracks is not None else None
@@ -1424,7 +1538,7 @@ class TrainModule(pl.LightningModule):
 
     def scan_measured(self, celltype):
         """(width,) bool: which tracks and Hi-C ``celltype`` has on disk."""
-        root = f'{self.hparams.dataset_data_root}/{self.hparams.dataset_assembly}/{celltype}'
+        root = f'{self.hparams.dataset_data_root}/{celltype_assembly(self.hparams, celltype)}/{celltype}'
         on_disk = lambda t: os.path.isfile(f'{root}/genomic_features/{t}.bw')
         hic = bool(self.hparams.predict_hic) and os.path.isdir(f'{root}/hic_matrix')
         return torch.tensor(self._layout_flags(on_disk, hic), dtype=torch.bool)
@@ -1497,9 +1611,9 @@ class TrainModule(pl.LightningModule):
 
     def predict_rad21_full(self, inputs, condition_vec=None):
         """Layer 2's rad21 prediction from ``inputs``, upsampled to (B, L), log1p space."""
-        abs_rad21 = 5 + self.rad21_idx
+        abs_rad21 = self.sequence_channels + self.rad21_idx
         no_rad21 = torch.cat([inputs[:, :, :abs_rad21], inputs[:, :, abs_rad21 + 1:]], dim=2)
-        pred = self.input_pred_model(no_rad21, conditioning_vec=condition_vec).get('1d')[:, :, 0]
+        pred = self.out_log1p(self.input_pred_model(no_rad21, conditioning_vec=condition_vec).get('1d')[:, :, 0])
         return F.interpolate(pred.unsqueeze(1), size=inputs.shape[1],
                              mode='linear', align_corners=True).squeeze(1).float()
 
@@ -1520,12 +1634,12 @@ class TrainModule(pl.LightningModule):
                 enf_full_log1p = torch.log1p(torch.clamp(
                     self.enformer_predict_1d(out, head_group=head_group), min=0))
             self._overwrite_rows(out, enf_full_log1p, enf_replace,
-                                 [5 + i for i in self.enformer_input_idx])
+                                 [self.sequence_channels + i for i in self.enformer_input_idx])
         if self.use_rad21 and replace[:, self.rad21_idx].any():
             rad21_up = self.predict_rad21_full(out, condition_vec)
             self._overwrite_rows(out, rad21_up.unsqueeze(-1),
                                  replace[:, self.rad21_idx:self.rad21_idx + 1],
-                                 [5 + self.rad21_idx])
+                                 [self.sequence_channels + self.rad21_idx])
         return out
 
     # ------------------------------------------------------------------
@@ -1576,25 +1690,24 @@ class TrainModule(pl.LightningModule):
         space, shape (B, 896, num_enformer_tracks) -- twice as many tracks when
         ``shared_group`` is given (the shared head's prediction appended).
 
-        Only the sequence channels (first 4) are used, reordered ATCG->ACGT and
-        padded with 0.25 at the genome edges, matching the inference pipeline.
+        Convert each sequence from ATCGN to ACGT and pad with 0.25. For a
+        diploid sample use equal haplotype weights in linear signal space.
         """
         ctx_start = tile_start - ENFORMER_TRIM
         ctx_end = ctx_start + ENFORMER_CONTEXT_LENGTH
         input_start = max(ctx_start, 0)
         input_end = min(ctx_end, inputs.shape[1])
-        win = inputs[:, input_start:input_end, :4]
-        if ctx_start < 0:
-            win = F.pad(win, (0, 0, -ctx_start, 0), "constant", 0.25)
-        if win.shape[1] < ENFORMER_CONTEXT_LENGTH:
-            win = F.pad(win, (0, 0, 0, ENFORMER_CONTEXT_LENGTH - win.shape[1]), "constant", 0.25)
-        win = win[:, :, [0, 2, 3, 1]].float()  # ATCG -> ACGT
-        grad_ctx = torch.enable_grad() if use_grad else torch.no_grad()
-        with grad_ctx:
-            # head_group routes each row to its celltype's heads (ignored when shared).
-            out = self.enformer(win, head_group=head_group,
-                                shared_group=shared_group)  # (B, 896, K), linear space (Softplus)
-        return out
+        with torch.set_grad_enabled(use_grad):
+            predictions = []
+            for offset in range(0, self.sequence_channels, 5):
+                win = inputs[:, input_start:input_end, offset:offset + 4]
+                left = max(0, -ctx_start)
+                right = ENFORMER_CONTEXT_LENGTH - left - win.shape[1]
+                if left or right:
+                    win = F.pad(win, (0, 0, left, right), 'constant', 0.25)
+                win = win[:, :, [0, 2, 3, 1]].float()
+                predictions.append(self.enformer(win, head_group=head_group, shared_group=shared_group))
+            return predictions[0] if len(predictions) == 1 else torch.stack(predictions).mean(0)
 
     def _tile_to_full(self, tile_out_linear, length):
         """Upsample a single tile's (B, 896, K) linear prediction to
@@ -1653,14 +1766,18 @@ class TrainModule(pl.LightningModule):
 
         ``track_mask`` (B, num_enformer_tracks) restricts the loss to the tracks
         each sample actually has measured."""
-        gt = inputs[:, tile_start:tile_start + ENFORMER_TARGET_LEN, self.enformer_gt_channels]
-        gt_ds = F.interpolate(gt.permute(0, 2, 1).float(), size=tile_out_linear.shape[1],
-                              mode='linear', align_corners=True).permute(0, 2, 1)
-        pred_log = torch.log1p(tile_out_linear)
+        length = ENFORMER_TARGET_LEN
+        gt = inputs[:, tile_start:tile_start + length, self.enformer_gt_channels]
+        gt_ds = self.pool_track_targets(gt, tile_out_linear.shape[1])
+        if getattr(self.hparams, 'enformer_loss', 'mse_log1p') == 'poisson':
+            # Poisson NLL up to a constant; the heads' affine output can dip below 0.
+            rate = tile_out_linear.float().clamp(min=1e-4)
+            per = rate - torch.clamp(torch.expm1(gt_ds.float()), min=0) * torch.log(rate)
+        else:
+            per = F.mse_loss(torch.log1p(tile_out_linear).float(), gt_ds, reduction='none')
         if track_mask is None:
-            return F.mse_loss(pred_log, gt_ds)
-        return self._masked_track_mean(F.mse_loss(pred_log.float(), gt_ds, reduction='none'),
-                                       track_mask)
+            return per.mean()
+        return self._masked_track_mean(per, track_mask)
 
     def enformer_predict_1d(self, inputs, head_group=None):
         """Full-window Enformer prediction in **linear** space (B, L, K).
@@ -1692,14 +1809,12 @@ class TrainModule(pl.LightningModule):
         loss only counts the samples whose target was actually measured (a
         simulated-missing track still supervises its own layer).
 
-        Memory: the Enformer contributes gradients through a single randomly
-        chosen tile per step (``enformer_assemble_full`` runs the rest under
-        no_grad), so peak memory stays ~= one Enformer forward pass.
+        Enformer contributes gradients through one random tile.
         """
         inputs, mat, target_1d_tracks, condition_vec, celltype_idx = self.proc_batch(batch)
         avail = self.batch_availability(batch, inputs, celltype_idx)
         L = inputs.shape[1]
-        abs_rad21 = 5 + self.rad21_idx if self.use_rad21 else None
+        abs_rad21 = self.sequence_channels + self.rad21_idx if self.use_rad21 else None
         head_group = self.head_group_for(celltype_idx)
         shared_group = self.shared_head_group
         mix_prob = self.current_mix_prob()
@@ -1714,9 +1829,6 @@ class TrainModule(pl.LightningModule):
         enf_measured = avail['input'][:, self.enformer_input_idx]
         enf_replace = replace[:, self.enformer_input_idx]
 
-        # ---- Layer 1: Enformer -------------------------------------------
-        # One random tile carries the gradient; used both for the supervised
-        # loss and (when mixing) as the differentiable region fed downstream.
         grad_tile_idx = random.randrange(len(self.enformer_tile_starts))
         use_enformer_mix = random.random() < mix_prob
         # Full-window tiling is needed when mixing whole tracks forward, and
@@ -1773,10 +1885,10 @@ class TrainModule(pl.LightningModule):
                 end = min(grad_start + ENFORMER_TARGET_LEN, L)
                 grad_up = self._tile_to_full(grad_out, L)[:, :end - grad_start, :]
                 for i in replaced:
-                    inputs[:, grad_start:end, 5 + self.enformer_input_idx[i]] = grad_up[:, :, i]
+                    inputs[:, grad_start:end, self.sequence_channels + self.enformer_input_idx[i]] = grad_up[:, :, i]
             else:
                 for i in replaced:
-                    inputs[:, :, 5 + self.enformer_input_idx[i]] = enf_full_log1p[:, :, i]
+                    inputs[:, :, self.sequence_channels + self.enformer_input_idx[i]] = enf_full_log1p[:, :, i]
 
         # Fill absent / simulated-missing layer-1 tracks over the full window.
         if enf_replace.any():
@@ -1784,7 +1896,7 @@ class TrainModule(pl.LightningModule):
                 inputs = inputs.clone()
                 cloned = True
             self._overwrite_rows(inputs, enf_full_log1p, enf_replace,
-                                 [5 + i for i in self.enformer_input_idx])
+                                 [self.sequence_channels + i for i in self.enformer_input_idx])
 
         # ---- Layer 2: RAD21 predictor (skipped when rad21 is not an input) --
         # Consumes seq + (possibly Enformer-predicted) non-rad21 tracks.
@@ -1796,11 +1908,9 @@ class TrainModule(pl.LightningModule):
                                               conditioning_vec=condition_vec).get('1d')
             rad21_pred = rad21_out[:, :, 0]  # (B, target_1d_size)
             gt_rad21 = inputs[:, :, abs_rad21].detach()  # ground-truth rad21 (never mixed)
-            gt_rad21_ds = F.interpolate(gt_rad21.unsqueeze(1), size=rad21_pred.shape[1],
-                                        mode='linear', align_corners=True).squeeze(1).float()
+            gt_rad21_ds = self.pool_track_targets(gt_rad21, rad21_pred.shape[1])
             rad21_measured = avail['input'][:, self.rad21_idx]
-            loss_rad21 = self._masked_mean(F.mse_loss(rad21_pred, gt_rad21_ds, reduction='none'),
-                                           rad21_measured)
+            loss_rad21 = self._masked_mean(self.loss_1d(rad21_pred, gt_rad21_ds), rad21_measured)
             self._log_weighted('train_loss_rad21', loss_rad21, int(rad21_measured.sum()),
                                on_step=True, on_epoch=True, prog_bar=True, logger=True, sync_dist=True)
 
@@ -1812,7 +1922,7 @@ class TrainModule(pl.LightningModule):
                 if not cloned:
                     inputs = inputs.clone()
                     cloned = True
-                rad21_up = F.interpolate(rad21_pred.unsqueeze(1), size=L,
+                rad21_up = F.interpolate(self.out_log1p(rad21_pred).unsqueeze(1), size=L,
                                          mode='linear', align_corners=True).squeeze(1).float()
                 rows = torch.ones_like(rad21_replace) if use_pred_rad21 else rad21_replace
                 self._overwrite_rows(inputs, rad21_up.unsqueeze(-1), rows.unsqueeze(-1), [abs_rad21])
@@ -1838,7 +1948,7 @@ class TrainModule(pl.LightningModule):
             feats_1d, idx_1d = self.layer3_1d_targets()
             target_1d_own = target_1d_tracks[:, :, idx_1d]
             target_measured = avail['target'][:, idx_1d]
-            sq_1d = F.mse_loss(pred_1d, target_1d_own, reduction='none')  # (B, L1, T)
+            sq_1d = self.loss_1d(pred_1d, target_1d_own)  # (B, L1, T)
             for i, feature in enumerate(feats_1d):
                 rows = target_measured[:, i]
                 self._log_weighted(f'train_loss_1d_{feature}', self._masked_mean(sq_1d[..., i], rows),
@@ -1849,7 +1959,7 @@ class TrainModule(pl.LightningModule):
             # centromere gap) has no valid bins and mask.sum() == 0, so guard the
             # division -- with --no-hic this is layer 3's only loss, so a single
             # empty window would otherwise NaN out the whole run.
-            mask = (target_1d_own != 0) & target_measured[:, None, :]
+            mask = self.loss_1d_mask(target_1d_own, target_measured)
             denom = mask.sum()
             loss_1d = (sq_1d * mask).sum() / denom if denom > 0 else sq_1d.sum() * 0.0
             self._log_weighted('train_loss_1d', loss_1d, int(target_measured.any(1).sum()),
@@ -1869,7 +1979,7 @@ class TrainModule(pl.LightningModule):
         inputs, mat, target_1d_tracks, condition_vec, celltype_idx = self.proc_batch(batch)
         avail = self.batch_availability(batch, inputs, celltype_idx)
         L = inputs.shape[1]
-        abs_rad21 = 5 + self.rad21_idx if self.use_rad21 else None
+        abs_rad21 = self.sequence_channels + self.rad21_idx if self.use_rad21 else None
         head_group = self.head_group_for(celltype_idx)
         enf_measured = avail['input'][:, self.enformer_input_idx]
         hic_measured = avail['hic']
@@ -1917,7 +2027,7 @@ class TrainModule(pl.LightningModule):
         filled = inputs
         if (~enf_measured).any():
             filled = self._overwrite_rows(inputs.clone(), enf_full_log1p, ~enf_measured,
-                                          [5 + i for i in self.enformer_input_idx])
+                                          [self.sequence_channels + i for i in self.enformer_input_idx])
 
         # ---- Layer 2: RAD21 predictor (skipped when rad21 is not an input) --
         loss_rad21 = 0.0
@@ -1975,7 +2085,7 @@ class TrainModule(pl.LightningModule):
             feats_1d, idx_1d = self.layer3_1d_targets()
             target_1d_tracks = target_1d_tracks[:, :, idx_1d]
             target_measured = avail['target'][:, idx_1d]
-            sq_1d = F.mse_loss(pred_1d, target_1d_tracks, reduction='none')  # (B, L1, T)
+            sq_1d = self.loss_1d(pred_1d, target_1d_tracks)  # (B, L1, T)
             for i, feature in enumerate(feats_1d):
                 rows = target_measured[:, i]
                 n = int(rows.sum())
@@ -1984,7 +2094,7 @@ class TrainModule(pl.LightningModule):
                 # Correlation for each 1D track (inverse log transform to linear space)
                 corr = None
                 if n:
-                    pred_track = torch.clamp(torch.exp(pred_1d[rows][..., i]) - 1, min=0)
+                    pred_track = self.out_linear(pred_1d[rows][..., i])
                     target_track = torch.clamp(torch.exp(target_1d_tracks[rows][..., i]) - 1, min=0)
                     corr = safe_corr(pred_track, target_track)
                 self._log_weighted(f'val_corr_1d_{feature}', corr, n,
@@ -1994,7 +2104,7 @@ class TrainModule(pl.LightningModule):
             # centromere gap) has no valid bins and mask.sum() == 0, so guard the
             # division -- with --no-hic this is layer 3's only loss, so a single
             # empty window would otherwise NaN out the whole run.
-            mask = (target_1d_tracks != 0) & target_measured[:, None, :]
+            mask = self.loss_1d_mask(target_1d_tracks, target_measured)
             denom = mask.sum()
             loss_1d = (sq_1d * mask).sum() / denom if denom > 0 else sq_1d.sum() * 0.0
             self._log_weighted('val_loss_1d', loss_1d, int(target_measured.any(1).sum()),
@@ -2009,7 +2119,7 @@ class TrainModule(pl.LightningModule):
         if self.hparams.predict_hic or target_1d_tracks is not None:
             chained = inputs.clone()
             for i, in_idx in enumerate(self.enformer_input_idx):
-                chained[:, :, 5 + in_idx] = enf_full_log1p[:, :, i]
+                chained[:, :, self.sequence_channels + in_idx] = enf_full_log1p[:, :, i]
             if self.use_rad21:
                 chained[:, :, abs_rad21] = self.predict_rad21_full(chained, condition_vec)
             chained_outputs = self(chained, conditioning_vec=condition_vec)
@@ -2028,7 +2138,7 @@ class TrainModule(pl.LightningModule):
                     n = int(rows.sum())
                     corr = None
                     if n:
-                        corr = safe_corr(torch.clamp(torch.expm1(chained_1d[rows][..., i]), min=0),
+                        corr = safe_corr(self.out_linear(chained_1d[rows][..., i]),
                                          torch.clamp(torch.expm1(target_1d_tracks[rows][..., i]), min=0))
                     self._log_weighted(f'val_corr_1d_chained_{feature}', corr, n,
                                        on_step=False, on_epoch=True, logger=True, sync_dist=True)
@@ -2087,19 +2197,19 @@ class TrainModule(pl.LightningModule):
             measured = filled.clone()
             for j in range(held_in.shape[1]):
                 if held_in[:, j].any():
-                    measured[:, :, 5 + j] = torch.where(held_in[:, j, None], inputs[:, :, 5 + j],
-                                                        measured[:, :, 5 + j])
+                    ch = self.sequence_channels + j
+                    measured[:, :, ch] = torch.where(held_in[:, j, None], inputs[:, :, ch], measured[:, :, ch])
             measured_hic = self(measured, conditioning_vec=condition_vec).get('hic')
 
         for sfx, scope in scopes:
             for i, t in enumerate(self.enformer_tracks):
                 if t in self.eval_tracks:
                     col = self.enformer_input_idx[i]
-                    c, n = corr_over(expm(enf_full_log1p[..., i]), expm(inputs[:, :, 5 + col]),
+                    c, n = corr_over(expm(enf_full_log1p[..., i]), expm(inputs[:, :, self.sequence_channels + col]),
                                      held_in[:, col] & scope)
                     self._log_weighted(f'gen_enformer_corr_1d_{t}{sfx}', c, n, **kw)
             if self.use_rad21 and 'rad21' in self.eval_tracks:
-                c, n = corr_over(expm(rad21_up), expm(inputs[:, :, 5 + self.rad21_idx]),
+                c, n = corr_over(expm(rad21_up), expm(inputs[:, :, self.sequence_channels + self.rad21_idx]),
                                  held_in[:, self.rad21_idx] & scope)
                 self._log_weighted(f'gen_corr_1d_first_layer_rad21{sfx}', c, n, **kw)
             if target_1d is not None:
@@ -2107,9 +2217,9 @@ class TrainModule(pl.LightningModule):
                     if t not in self.eval_tracks:
                         continue
                     rows = held_tgt[:, i] & scope
-                    c, n = corr_over(expm(layer3_outputs['1d'][..., i]), expm(target_1d[..., i]), rows)
+                    c, n = corr_over(self.out_linear(layer3_outputs['1d'][..., i]), expm(target_1d[..., i]), rows)
                     self._log_weighted(f'gen_corr_1d_{t}{sfx}', c, n, **kw)
-                    chained = expm(chained_outputs['1d'][..., i]) if chained_outputs is not None else None
+                    chained = self.out_linear(chained_outputs['1d'][..., i]) if chained_outputs is not None else None
                     c, n = corr_over(chained, expm(target_1d[..., i]), rows)
                     self._log_weighted(f'gen_corr_1d_chained_{t}{sfx}', c, n, **kw)
             if score_hic:
@@ -2137,7 +2247,8 @@ class TrainModule(pl.LightningModule):
         inputs, mat, target_1d_tracks, condition_vec, celltype_idx = self.proc_batch(batch)
         avail = self.batch_availability(batch, inputs, celltype_idx)
         # Absent and held-out input tracks come from the hierarchy, as in validation.
-        inputs = self.fill_missing_inputs(inputs, ~avail['input'], condition_vec=condition_vec,
+        replace = ~avail['input']
+        inputs = self.fill_missing_inputs(inputs, replace, condition_vec=condition_vec,
                                           head_group=self.head_group_for(celltype_idx))
         outputs = self(inputs, conditioning_vec=condition_vec)
 
@@ -2155,7 +2266,7 @@ class TrainModule(pl.LightningModule):
             feats_1d, idx_1d = self.layer3_1d_targets()
             target_1d_tracks = target_1d_tracks[:, :, idx_1d]
             target_measured = avail['target'][:, idx_1d]
-            sq_1d = F.mse_loss(pred_1d, target_1d_tracks, reduction='none')
+            sq_1d = self.loss_1d(pred_1d, target_1d_tracks)
             # log each 1D track loss separately
             for i, feature in enumerate(feats_1d):
                 rows = target_measured[:, i]
@@ -2165,7 +2276,7 @@ class TrainModule(pl.LightningModule):
 
             # Only score bins where the target is non-zero, in samples that have
             # the track at all (guarding the all-zero window, see training_step).
-            mask = (target_1d_tracks != 0) & target_measured[:, None, :]
+            mask = self.loss_1d_mask(target_1d_tracks, target_measured)
             denom = mask.sum()
             loss_1d = (sq_1d * mask).sum() / denom if denom > 0 else sq_1d.sum() * 0.0
             total_loss += loss_1d * self.hparams.training_loss_weight_1d
@@ -2274,7 +2385,8 @@ class TrainModule(pl.LightningModule):
 
     def get_dataset(self, args, mode, celltype):
 
-        celltype_root = f'{args.dataset_data_root}/{args.dataset_assembly}/{celltype}'
+        assembly = celltype_assembly(args, celltype)
+        celltype_root = f'{args.dataset_data_root}/{assembly}/{celltype}'
         self.check_data_availability(args, celltype, celltype_root)
         genomic_features = {}
         for feature in args.input_features:
@@ -2292,12 +2404,15 @@ class TrainModule(pl.LightningModule):
             alt_assembly = alt_assemblies[args.dataset_celltypes.index(celltype)]
 
         if args.conditioning_vec is not None:
-            conditioning_value = args.conditioning_vec[args.dataset_celltypes.index(celltype)]
+            conditioning_value = condition_string(args, celltype)
             conditioning_value = np.array([float(x) for x in conditioning_value.split(',')])
             print(f'Using conditioning value {conditioning_value} for cell type {celltype}')
 
-        dataset = genome_dataset.GenomeDataset(celltype_root, 
-                                args.dataset_assembly,
+        noise_free = list(getattr(self, 'enformer_tracks', []))
+        if self.use_rad21:
+            noise_free.append('rad21')
+        dataset = genome_dataset.GenomeDataset(celltype_root,
+                                assembly,
                                 input_feat_dicts = genomic_features, 
                                 target_feat_dicts = target_features,
                                 predict_hic = args.predict_hic,
@@ -2312,16 +2427,16 @@ class TrainModule(pl.LightningModule):
                                 include_sequence = True,
                                 include_genomic_features = True,
                                 conditioning_vec = conditioning_value if args.conditioning_vec is not None else None,
-                                # Only tag samples with their celltype when layer 1
-                                # actually routes on it; otherwise the batch tuple stays
-                                # exactly as every other trainer expects it.
-                                celltype_index = (args.dataset_celltypes.index(celltype)
+                                celltype_index = (self.celltype_index_of(celltype)
                                                   if self.emit_celltype_index else None),
                                 # Read back by proc_batch / batch_availability.
                                 return_availability = self.batch_has_availability,
                                 allow_missing_hic = self.supports_missing_data,
                                 # --layer2-only: rad21 is read as an input track.
                                 inputs_only = getattr(args, 'layer2_only', False),
+                                # Supervised tracks double as inputs. Augment only predictors.
+                                noise_free_features = noise_free,
+                                hierarchical_targets = True,
                                 )
 
         # Record length for printing validation image
@@ -2330,6 +2445,10 @@ class TrainModule(pl.LightningModule):
             print('Validation loader length:', self.val_length)
 
         return dataset
+
+    def celltype_index_of(self, celltype):
+        """Index a sample of ``celltype`` carries (its position in --celltypes)."""
+        return list(self.hparams.dataset_celltypes).index(celltype)
 
     def get_dataloader(self, args, mode):
         datasets = []
@@ -2360,8 +2479,8 @@ class TrainModule(pl.LightningModule):
             batch_size=batch_size,
             num_workers=num_workers,
             pin_memory=True,
-            prefetch_factor=1,
-            persistent_workers=True
+            prefetch_factor=1 if num_workers else None,
+            persistent_workers=bool(num_workers)
         )
         return dataloader
 
@@ -2688,7 +2807,7 @@ def init_layer1_training(args):
 # ---------------------------------------------------------------------------
 class Layer2OnlyModule(TrainModule):
     """Train only layer 2: rad21 from the measured non-rad21 input tracks
-    (plus sequence, unless --layer2-no-seq).
+    (plus sequence with --layer2-seq).
 
     Layers 1 and 3 are never built, so nothing upstream can fill a missing
     track: every celltype must have every input bigwig.  The losses and metric
@@ -2725,40 +2844,73 @@ class Layer2OnlyModule(TrainModule):
         pass
 
     def _rad21_step(self, batch):
-        """(prediction upsampled to (B, L), measured rad21 (B, L)), log1p space."""
+        """(raw output, measured rad21 log1p), both at the model's output length --
+        scored there in training too, against the downsampled measured track."""
         inputs, _, _, condition_vec, _ = self.proc_batch(batch)
-        return self.predict_rad21_full(inputs, condition_vec), inputs[:, :, 5 + self.rad21_idx]
+        abs_rad21 = self.sequence_channels + self.rad21_idx
+        no_rad21 = torch.cat([inputs[:, :, :abs_rad21], inputs[:, :, abs_rad21 + 1:]], dim=2)
+        raw = self.input_pred_model(no_rad21, conditioning_vec=condition_vec).get('1d')[:, :, 0]
+        gt = self.pool_track_targets(inputs[:, :, abs_rad21], raw.shape[1])
+        return raw, gt
 
     def training_step(self, batch, batch_idx):
-        # As in TrainModule.training_step: score at the model's output length
-        # against the downsampled measured track.
-        inputs, _, _, condition_vec, _ = self.proc_batch(batch)
-        abs_rad21 = 5 + self.rad21_idx
-        no_rad21 = torch.cat([inputs[:, :, :abs_rad21], inputs[:, :, abs_rad21 + 1:]], dim=2)
-        pred = self.input_pred_model(no_rad21, conditioning_vec=condition_vec).get('1d')[:, :, 0]
-        gt = F.interpolate(inputs[:, :, abs_rad21].unsqueeze(1), size=pred.shape[1],
-                           mode='linear', align_corners=True).squeeze(1).float()
-        loss = F.mse_loss(pred, gt)
+        raw, gt = self._rad21_step(batch)
+        loss = self.loss_1d(raw, gt).mean()
         self.log('train_loss_rad21', loss, on_step=True, on_epoch=True, prog_bar=True, logger=True, sync_dist=True)
         self.log('train_loss', loss, on_step=True, on_epoch=True, prog_bar=True, logger=True, sync_dist=True)
         return loss
 
-    def validation_step(self, batch, batch_idx):
-        pred, gt = self._rad21_step(batch)
-        loss = F.mse_loss(pred, gt)
-        corr = safe_corr(torch.clamp(torch.expm1(pred), min=0), torch.clamp(torch.expm1(gt), min=0))
-        self.log('val_loss_rad21', loss, on_step=False, on_epoch=True, prog_bar=True, logger=True, sync_dist=True)
-        self.log('val_loss', loss, on_step=False, on_epoch=True, prog_bar=True, logger=True, sync_dist=True)
-        self._log_weighted('val_corr_1d_first_layer_rad21', corr, pred.shape[0],
-                           on_step=False, on_epoch=True, prog_bar=True, logger=True, sync_dist=True)
+    @property
+    def heldout_celltypes(self):
+        return list(getattr(self.hparams, 'heldout_celltypes', None) or [])
+
+    def get_dataloader(self, args, mode):
+        # Training celltypes as usual; in validation, one extra dataloader per
+        # --heldout-celltypes celltype (same chr10 windows, never trained on).
+        main = super().get_dataloader(args, mode)
+        if mode != 'val' or not self.heldout_celltypes:
+            return main
+        loaders = [main]
+        for celltype in self.heldout_celltypes:
+            batch_size = args.dataloader_batch_size
+            workers = max(1, args.dataloader_num_workers // 2) if args.dataloader_num_workers else 0
+            if not args.dataloader_ddp_disabled:
+                batch_size = int(batch_size / args.trainer_num_gpu)
+                workers = max(1, int(workers / args.trainer_num_gpu)) if workers else 0
+            loaders.append(torch.utils.data.DataLoader(
+                self.get_dataset(args, mode, celltype), shuffle=False, batch_size=batch_size,
+                num_workers=workers, pin_memory=True, prefetch_factor=1 if workers else None,
+                persistent_workers=bool(workers)))
+        print(f'[layer2] validation: training celltypes + held-out {self.heldout_celltypes}')
+        return loaders
+
+    def validation_step(self, batch, batch_idx, dataloader_idx=0):
+        # val_loss follows --target-loss (checkpoint selection); val_mse_log1p_rad21
+        # is the same number for every loss, for comparing runs.  Dataloaders
+        # after the first are --heldout-celltypes, logged under heldout_<celltype>_*.
+        raw, gt = self._rad21_step(batch)
+        loss = self.loss_1d(raw, gt).mean()
+        corr = safe_corr(self.out_linear(raw), torch.clamp(torch.expm1(gt), min=0))
+        mse = F.mse_loss(self.out_log1p(raw), gt)
+        kw = dict(on_step=False, on_epoch=True, logger=True, sync_dist=True, add_dataloader_idx=False)
+        if dataloader_idx > 0:
+            pre = f'heldout_{self.heldout_celltypes[dataloader_idx - 1]}'
+            self.log(f'{pre}_loss_rad21', loss, **kw)
+            self.log(f'{pre}_mse_log1p_rad21', mse, **kw)
+            self._log_weighted(f'{pre}_corr_rad21', corr, raw.shape[0], prog_bar=True, **kw)
+            return loss
+        self.log('val_loss_rad21', loss, prog_bar=True, **kw)
+        self.log('val_loss', loss, prog_bar=True, **kw)
+        self.log('val_mse_log1p_rad21', mse, **kw)
+        self._log_weighted('val_corr_1d_first_layer_rad21', corr, raw.shape[0], prog_bar=True, **kw)
         return loss
 
     def test_step(self, batch, batch_idx):
-        pred, gt = self._rad21_step(batch)
-        loss = F.mse_loss(pred, gt)
-        corr = safe_corr(torch.clamp(torch.expm1(pred), min=0), torch.clamp(torch.expm1(gt), min=0))
+        raw, gt = self._rad21_step(batch)
+        loss = self.loss_1d(raw, gt).mean()
+        corr = safe_corr(self.out_linear(raw), torch.clamp(torch.expm1(gt), min=0))
         self.log('test_loss', loss, on_step=False, on_epoch=True, prog_bar=True, logger=True, sync_dist=True)
-        self._log_weighted('test_corr_1d_rad21', corr, pred.shape[0],
+        self._log_weighted('test_corr_1d_rad21', corr, raw.shape[0],
                            on_step=False, on_epoch=True, prog_bar=True, logger=True, sync_dist=True)
         return loss
 
@@ -2781,15 +2933,15 @@ def init_layer2_training(args):
     """``--layer2-only``: train the RAD21 predictor alone."""
     pl.seed_everything(args.run_seed, workers=True)
     pl_module = Layer2OnlyModule(args)
-    checkpoint_callback = callbacks.ModelCheckpoint(dirpath=f'{args.run_save_path}/models',
-                                                    save_top_k=args.trainer_save_top_n,
-                                                    monitor='val_loss', save_last=True)
-    early_stop_callback = callbacks.EarlyStopping(monitor='val_loss', mode='min', min_delta=0.0,
-                                                  patience=args.trainer_patience)
+    metric = getattr(args, 'checkpoint_metric', 'val_loss') or 'val_loss'
+    mode = 'max' if 'corr' in metric else 'min'
+    early_stop_callback, checkpoint_callback = selection_callbacks(args)
     lr_monitor = callbacks.LearningRateMonitor(logging_interval='epoch')
+    print(f'[layer2] target loss {getattr(args, "target_loss", "mse_log1p")}, checkpoints by {metric} ({mode}), '
+          'noise-free rad21 target.')
     logger = None
     if args.use_wandb:
-        logger = WandbLogger(project='c.shark')
+        logger = WandbLogger(project='c.shark', name=getattr(args, 'run_name', None))
         logger.watch(pl_module.input_pred_model)
     trainer = pl.Trainer(strategy='ddp' if args.trainer_num_gpu > 1 else 'auto',
                          precision='bf16-mixed',
@@ -2798,7 +2950,9 @@ def init_layer2_training(args):
                          gradient_clip_val=1,
                          logger=logger,
                          callbacks=[checkpoint_callback, early_stop_callback, lr_monitor],
-                         max_epochs=args.trainer_max_epochs)
+                         max_epochs=args.trainer_max_epochs,
+                         limit_train_batches=getattr(args, 'limit_batches', None),
+                         limit_val_batches=getattr(args, 'limit_batches', None))
     trainloader = pl_module.get_dataloader(args, 'train')
     valloader = pl_module.get_dataloader(args, 'val')
     trainer.fit(pl_module, train_dataloaders=trainloader, val_dataloaders=valloader)

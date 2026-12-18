@@ -1,6 +1,7 @@
 import math
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 import cshark.model.blocks as blocks
 
@@ -196,10 +197,69 @@ class CSharkUniversalModel(nn.Module):
         return input_map
 
 
+def use_log1p_1d_outputs(model, target_loss):
+    """Inference: make a ``--target-loss poisson`` model's 1D head return
+    log1p(rate) = softplus(log rate), the same space an mse_log1p model outputs,
+    so every reader that assumes log1p (expm1 to get linear) stays correct.
+    Training never sets this -- its losses work on the raw head output."""
+    if model is not None and target_loss == 'poisson' and hasattr(model, 'log1p_1d_output'):
+        model.log1p_1d_output = True
+    return model
+
+
+def mark_module_1d_outputs(module):
+    """``use_log1p_1d_outputs`` on a loaded training module's layer 3 (``model``)
+    and layer 2 (``input_pred_model``), from its ``target_loss`` hparam."""
+    hp = getattr(module, 'hparams', {}) or {}
+    tl = (hp.get('target_loss') if hasattr(hp, 'get') else getattr(hp, 'target_loss', None)) or 'mse_log1p'
+    for name in ('model', 'input_pred_model'):
+        use_log1p_1d_outputs(getattr(module, name, None), tl)
+    return module
+
+
+def build_hierarchical_model(hp, layer, n_inputs, n_targets, *, inference=False,
+                             condition=None, record_attn=False):
+    """Build the same layer 2 or 3 network for training and checkpoint readers.
+
+    A named inference condition selects a row of the saved condition table.
+    An explicit vector passed to forward always overrides that default.
+    """
+    if layer not in (2, 3):
+        raise ValueError(f'Expected layer 2 or 3, got {layer}')
+    vectors = hp.get('conditioning_vec')
+    size = len(vectors[0].split(',')) if vectors else None
+    mat_size = hp.get('mat_size', 512)
+    if layer == 2:
+        mat_size = hp.get('layer2_mat_size') or mat_size
+    model_cls = globals()[hp.get('model_type', 'MultiTaskConvTransModel')]
+    model = model_cls(
+        num_genomic_features=n_inputs, num_target_tracks=n_targets,
+        conditioning_vec_size=size, mid_hidden=hp.get('model_latent_dim', 256),
+        predict_hic=layer == 3 and hp.get('predict_hic', True),
+        diploid=hp.get('dataset_assembly2') is not None, predict_1d=n_targets > 0,
+        target_mat_size=mat_size, target_1d_length=hp.get('target_1d_size', 8192),
+        recon_1d=hp.get('recon_1d', True), seq_filter_size=hp.get('seq_filter_size', 3),
+        activation_1d=None, use_seq=not hp.get(f'layer{layer}_no_seq', False),
+        record_attn=record_attn,
+    )
+    if inference and size:
+        table = hp.get('condition_table') or {}
+        if condition is not None and condition not in table:
+            raise ValueError(f'Unknown layer {layer} condition {condition!r}')
+        row = table.get(condition if condition is not None else 'untagged_untreated')
+        values = [float(x) for x in row.split(',')] if row is not None else [0.] * size
+        if len(values) != size:
+            raise ValueError(f'Expected {size} condition values, got {len(values)}')
+        model.register_buffer('default_conditioning_vec', torch.tensor([values]), persistent=False)
+    return model
+
+
 class MultiTaskConvTransModel(nn.Module): # Renamed for clarity
     """
     Predicts both 2D Hi-C maps and 1D tracks.
     """
+    # Set by use_log1p_1d_outputs at inference for Poisson-trained checkpoints.
+    log1p_1d_output = False
     def __init__(self, num_genomic_features,
                  num_target_tracks=0, # Number of 1D tracks to predict
                  conditioning_vec_size=0, # Size of conditioning vector to concatenate
@@ -327,6 +387,9 @@ class MultiTaskConvTransModel(nn.Module): # Renamed for clarity
         # Shape: [batch, 5 + num_genomic_features, length]
 
         # 2. Encode
+        if conditioning_vec is None and getattr(self, 'default_conditioning_vec', None) is not None:
+            conditioning_vec = self.default_conditioning_vec.to(x.device).expand(x.shape[0], -1)
+
         if self.recon_1d:  # use full features for 1d prediction (input tracks are reconstructed)
             latent_seq = self.encoder(x)
         else: # only use full features for Hi-C and other 1d predictions (input tracks are predicted only from sequence features)
@@ -407,6 +470,9 @@ class MultiTaskConvTransModel(nn.Module): # Renamed for clarity
 
         if self.record_attn:
             outputs['attn_weights'] = attn_weights # Add weights to output dict if recorded
+
+        if self.log1p_1d_output and outputs.get('1d') is not None:
+            outputs['1d'] = F.softplus(outputs['1d'].float())    # log rate -> log1p(rate)
 
         # Return dictionary of predictions
         return outputs
