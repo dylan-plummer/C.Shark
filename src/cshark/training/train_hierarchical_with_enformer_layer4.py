@@ -433,7 +433,7 @@ class Layer4TrainModule(HierarchicalTrainModule):
         """Run layer 4 and return ``(total_loss, {name: value})``."""
         hp = self.hparams
         seq = inputs[:, :, :5]
-        tracks = inputs[:, :, [5 + i for i in self.layer4_input_idx]]
+        tracks = inputs[:, :, [self.sequence_channels + i for i in self.layer4_input_idx]]
 
         donor = batch.get('donor_pos') if hp.layer4_junction_head else None
         acceptor = batch.get('acceptor_pos') if hp.layer4_junction_head else None
@@ -539,7 +539,7 @@ class Layer4TrainModule(HierarchicalTrainModule):
         if not self._track_means_ready:
             self._estimate_track_means(target_1d)
         L = inputs.shape[1]
-        abs_rad21 = 5 + self.rad21_idx if self.use_rad21 else None
+        abs_rad21 = self.sequence_channels + self.rad21_idx if self.use_rad21 else None
         head_group = self.head_group_for(celltype_idx)
         mix_prob = self.current_mix_prob() if prefix == 'train' else 0.0
         total = 0.0
@@ -580,12 +580,12 @@ class Layer4TrainModule(HierarchicalTrainModule):
                 end = min(grad_start + ENFORMER_TARGET_LEN, L)
                 grad_up = self._tile_to_full(grad_out, L)[:, :end - grad_start, :]
                 for i in replaced:
-                    ch = 5 + self.enformer_input_idx[i]
+                    ch = self.sequence_channels + self.enformer_input_idx[i]
                     inputs[:, grad_start:end, ch] = self._blend(
                         inputs[:, grad_start:end, ch], grad_up[:, :, i], alpha)
             else:
                 for i in replaced:
-                    ch = 5 + self.enformer_input_idx[i]
+                    ch = self.sequence_channels + self.enformer_input_idx[i]
                     inputs[:, :, ch] = self._blend(
                         inputs[:, :, ch], enf_full_log1p[:, :, i], alpha)
 
@@ -596,16 +596,15 @@ class Layer4TrainModule(HierarchicalTrainModule):
             rad21_pred = self.input_pred_model(
                 inputs_wo, conditioning_vec=condition_vec).get('1d')[:, :, 0]
             gt = inputs[:, :, abs_rad21].detach()
-            gt_ds = F.interpolate(gt.unsqueeze(1), size=rad21_pred.shape[1],
-                                  mode='linear', align_corners=True).squeeze(1).float()
-            loss_rad21 = F.mse_loss(rad21_pred, gt_ds)
+            gt_ds = self.pool_track_targets(gt, rad21_pred.shape[1])
+            loss_rad21 = self.loss_1d(rad21_pred, gt_ds).mean()
             total = total + hp.training_loss_weight_rad21 * loss_rad21
             self.log(f'{prefix}_loss_rad21', loss_rad21, on_epoch=True,
                      logger=True, sync_dist=True)
             if random.random() < mix_prob and self._mix_gate_open('rad21'):
                 inputs = inputs.clone()
                 rad21_up = F.interpolate(
-                    rad21_pred.unsqueeze(1), size=L, mode='linear',
+                    self.out_log1p(rad21_pred).unsqueeze(1), size=L, mode='linear',
                     align_corners=True).squeeze(1).float()
                 inputs[:, :, abs_rad21] = self._blend(
                     inputs[:, :, abs_rad21], rad21_up, self.current_mix_alpha())
@@ -621,7 +620,7 @@ class Layer4TrainModule(HierarchicalTrainModule):
         if outputs.get('1d') is not None and hp.training_loss_weight_1d > 0:
             pred_1d = outputs['1d']
             _, idx = self.layer3_1d_targets()
-            loss_1d = F.mse_loss(pred_1d, target_1d[:, :, idx])
+            loss_1d = self.loss_1d(pred_1d, target_1d[:, :, idx]).mean()
             total = total + hp.training_loss_weight_1d * loss_1d
             self.log(f'{prefix}_loss_1d', loss_1d, on_epoch=True, logger=True,
                      sync_dist=True)
@@ -736,13 +735,13 @@ class Layer4TrainModule(HierarchicalTrainModule):
             self.enformer_predict_1d(inputs, head_group=head_group), min=0))
         chained = inputs.clone()
         for i, in_idx in enumerate(self.enformer_input_idx):
-            chained[:, :, 5 + in_idx] = enf[:, :, i]
+            chained[:, :, self.sequence_channels + in_idx] = enf[:, :, i]
         if self.use_rad21:
-            abs_rad21 = 5 + self.rad21_idx
+            abs_rad21 = self.sequence_channels + self.rad21_idx
             no_rad21 = torch.cat([chained[:, :, :abs_rad21],
                                   chained[:, :, abs_rad21 + 1:]], dim=2)
-            pred = self.input_pred_model(
-                no_rad21, conditioning_vec=condition_vec).get('1d')[:, :, 0]
+            pred = self.out_log1p(self.input_pred_model(
+                no_rad21, conditioning_vec=condition_vec).get('1d')[:, :, 0])
             chained[:, :, abs_rad21] = F.interpolate(
                 pred.unsqueeze(1), size=L, mode='linear',
                 align_corners=True).squeeze(1).float()
@@ -758,7 +757,7 @@ class Layer4TrainModule(HierarchicalTrainModule):
         otherwise dictates the Pearson.
         """
         seq = inputs[:, :, :5]
-        tracks = inputs[:, :, [5 + i for i in self.layer4_input_idx]]
+        tracks = inputs[:, :, [self.sequence_channels + i for i in self.layer4_input_idx]]
         out = self.expression_model(
             seq, tracks, contact_map,
             gene_bins=batch.get('gene_bins') if self.hparams.layer4_gene_head else None,

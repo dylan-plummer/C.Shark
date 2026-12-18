@@ -2,6 +2,7 @@ import torch
 import torch.nn as nn
 import numpy as np
 import copy
+import warnings
 
 from itertools import combinations
 
@@ -374,24 +375,55 @@ class TransformerEncoder(torch.nn.TransformerEncoder):
         return torch.nn.modules.ModuleList([copy.deepcopy(module) for i in range(N)])
 
 class PositionalEncoding(nn.Module):
+    """Sinusoidal positions for batch-first (batch, bins, hidden) tensors.
 
-    def __init__(self, hidden, dropout = 0.1, max_len = 256):
+    The saved layout distinguishes original checkpoints (N, 1, H), which
+    encoded batch rows, from corrected ones (1, N, H). Keep the original
+    behavior when evaluating those weights, including after re-saving.
+    """
+
+    def __init__(self, hidden, dropout=0.1, max_len=512):
         super().__init__()
         self.dropout = nn.Dropout(p=dropout)
-        position = torch.arange(max_len).unsqueeze(1)
-        div_term = torch.exp(torch.arange(0, hidden, 2) * (-np.log(10000.0) / hidden))
-        pe = torch.zeros(max_len, 1, hidden)
-        pe[:, 0, 0::2] = torch.sin(position * div_term)
-        pe[:, 0, 1::2] = torch.cos(position * div_term)
-        self.register_buffer('pe', pe)
+        self.register_buffer('pe', self._table(max_len, hidden))
+
+    @staticmethod
+    def _table(length, hidden, device=None):
+        position = torch.arange(length, device=device).unsqueeze(1)
+        div_term = torch.exp(torch.arange(0, hidden, 2, device=device) * (-np.log(10000.0) / hidden))
+        angles = position * div_term
+        return torch.stack((angles.sin(), angles.cos()), dim=-1).flatten(1)[None, :, :hidden]
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        pe = state_dict.get(prefix + 'pe')
+        if (pe is not None and pe.ndim == 3 and 1 in pe.shape[:2]
+                and pe.shape[2] == self.pe.shape[2] and pe.shape != self.pe.shape):
+            if pe.size(0) > 1:
+                warnings.warn('Loading legacy batch-row positions for checkpoint compatibility. '
+                              'Use singleton batches for scoring and genomic positions for new training.',
+                              UserWarning)
+            self.pe = self.pe.new_empty(pe.shape)
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def forward(self, x):
-        """
-        Args:
-            x: Tensor, shape [seq_len, batch_size, embedding_dim]
-        """
-        x = x + self.pe[:x.size(0)]
-        return self.dropout(x)
+        if self.pe.size(0) != 1:
+            return self.dropout(x + self.pe[:x.size(0)])  # legacy checkpoint
+        pe = self.pe
+        if x.size(1) > pe.size(1):
+            pe = self._table(x.size(1), x.size(2), x.device).to(pe.dtype)
+        return self.dropout(x + pe[:, :x.size(1)])
+
+
+def load_for_finetuning(model, weights):
+    """Warm-start learned weights, keeping the new model's genomic positions."""
+    weights = weights.copy()
+    for name, module in model.named_modules():
+        if isinstance(module, PositionalEncoding):
+            key = (name + '.' if name else '') + 'pe'
+            if key in weights:
+                weights[key] = module.pe
+    return model.load_state_dict(weights, strict=True)
+
 
 class AttnModule(nn.Module):
     def __init__(self, hidden = 128, layers = 8, record_attn = False, inpu_dim = 256):
@@ -414,4 +446,4 @@ class AttnModule(nn.Module):
         return output
 
     def inference(self, x):
-        return self.module(x)
+        return self.forward(x)

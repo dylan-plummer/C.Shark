@@ -83,7 +83,7 @@ def layer3_output_features(hp):
     return feats
 
 
-def load_layer3_model(checkpoint_path, device):
+def load_layer3_model(checkpoint_path, device, condition=None):
     """Rebuild the layer-3 (Hi-C + 1D) model from a hierarchical checkpoint.
 
     Returns ``(model, hparams)``; ``hparams.layer3_output_features`` is set to
@@ -117,24 +117,13 @@ def load_layer3_model(checkpoint_path, device):
             f'{getattr(hp, "layer3_exclude_layer4_targets", False)}\n'
             'Cannot tell which channel is which track; refusing to guess.')
     hp.layer3_output_features = out_feats
-    cond = getattr(hp, 'conditioning_vec', None)
-    ModelClass = getattr(corigami_models, hp.model_type)
-    model = ModelClass(
-        num_genomic_features=len(hp.input_features),
-        num_target_tracks=len(out_feats),
-        conditioning_vec_size=len(cond[0].split(',')) if cond is not None else None,
-        mid_hidden=hp.model_latent_dim,
-        predict_hic=hp.predict_hic,
-        diploid=getattr(hp, 'dataset_assembly2', None) is not None,
-        predict_1d=True,
-        target_mat_size=hp.mat_size,
-        target_1d_length=hp.target_1d_size,
-        recon_1d=hp.recon_1d,
-        seq_filter_size=hp.seq_filter_size,
-        activation_1d=None,
-    )
+
+    model = corigami_models.build_hierarchical_model(
+        vars(hp), 3, len(hp.input_features), len(out_feats), inference=True, condition=condition)
     model.load_state_dict(state, strict=True)
     model.eval().to(device)
+    # Poisson-trained 1D heads output a log rate; read them as log1p like the rest.
+    corigami_models.use_log1p_1d_outputs(model, vars(hp).get('target_loss') or 'mse_log1p')
     dropped = [f for f in hp.output_features if f not in out_feats]
     print(f'[hier] Layer 3: inputs {list(hp.input_features)} -> outputs '
           f'{out_feats} (window {HIER_WINDOW:,} bp, '

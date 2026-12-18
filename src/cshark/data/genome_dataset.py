@@ -30,7 +30,9 @@ class GenomeDataset(Dataset):
                        celltype_index=None,
                        return_availability=False,
                        allow_missing_hic=False,
-                       inputs_only=False):
+                       inputs_only=False,
+                       noise_free_features=(),
+                       hierarchical_targets=False):
         print('CTCF KO:', ctcf_ko)
         self.data_root = celltype_root
         # Index of this celltype within the trainer's --celltypes list.  When set,
@@ -48,6 +50,16 @@ class GenomeDataset(Dataset):
         # training augmentation has added noise to its -1 placeholder.
         self.return_availability = return_availability
         self.allow_missing_hic = allow_missing_hic
+        # Input tracks that the training augmentation must NOT add Gaussian noise
+        # to -- e.g. rad21 for the layer-2 trainer, whose target is read from the
+        # inputs (noise there is label noise, and biased once a Poisson loss maps
+        # it back to linear counts).
+        names = list(input_feat_dicts.keys())
+        unknown = [f for f in noise_free_features if f not in names]
+        if unknown:
+            raise ValueError(f'noise_free_features {unknown} are not input features {names}')
+        self.hierarchical_targets = hierarchical_targets
+        self.noise_free_idx = tuple(names.index(f) for f in noise_free_features)
         self.include_sequence = include_sequence
         self.include_genomic_features = include_genomic_features
         self.predict_hic = predict_hic
@@ -183,7 +195,9 @@ class GenomeDataset(Dataset):
                                                         hic_log_transform=self.hic_log_transform,
                                                         use_aug=self.use_aug,
                                                         ctcf_ko=self.ctcf_ko,
-                                                        allow_missing_hic=self.allow_missing_hic)
+                                                        allow_missing_hic=self.allow_missing_hic,
+                                                        noise_free_idx=self.noise_free_idx,
+                                                        hierarchical_targets=self.hierarchical_targets)
             lengths.append(len(chr_data_dict[chr_name]))
         print('Chromosome datasets loaded')
         return chr_data_dict, lengths

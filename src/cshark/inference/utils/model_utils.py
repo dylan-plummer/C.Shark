@@ -78,7 +78,21 @@ def _extract_main_model_state_dict(state_dict):
             if k.startswith(prefix) and not k.startswith(drop_prefixes)}
 
 
-def load_default(model_path, record_attn=False,
+def load_default(model_path, *args, **kwargs):
+    """``_load_default`` plus: a ``--target-loss poisson`` checkpoint's 1D head is
+    switched to log1p output (corigami_models.use_log1p_1d_outputs), the space
+    every caller of this loader assumes."""
+    from cshark.model.corigami_models import use_log1p_1d_outputs
+    model = _load_default(model_path, *args, **kwargs)
+    try:
+        hp = torch.load(model_path, map_location='cpu', weights_only=False, mmap=True).get('hyper_parameters', {})
+        use_log1p_1d_outputs(model, dict(hp).get('target_loss') or 'mse_log1p')
+    except Exception as e:            # plain state-dict files have no hparams
+        print(f'[model_utils] target_loss not read from {model_path}: {e}')
+    return model
+
+
+def _load_default(model_path, record_attn=False,
                  num_genomic_features=2, mat_size=256,
                  seq_filter_size=3,
                  recon_1d=False,
@@ -87,7 +101,7 @@ def load_default(model_path, record_attn=False,
                  diploid=False,
                  no_hic=False,
                  conditioning_vec_size=0,
-                 model_name='ConvTransModel'):
+                 model_name='ConvTransModel', condition=None):
     # Pre-load checkpoint once to detect model type and infer dimensions
     _device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     _ckpt = torch.load(model_path, map_location=_device, weights_only=False)
@@ -97,6 +111,16 @@ def load_default(model_path, record_attn=False,
     # checkpoint the state dict also holds `input_pred_model.*` and `enformer.*`;
     # those must be dropped here (this loader only builds the main model).
     _sd_clean = _extract_main_model_state_dict(_sd)
+    if ((_hp.get('no_layer1') or (_hp.get('conditioning_vec') and 'enformer_tracks' in _hp))
+            and _hp.get('model_type') == 'MultiTaskConvTransModel'):
+        model = corigami_models.build_hierarchical_model(
+            _hp, 3, len(_hp['input_features']), len(_hp.get('output_features') or []),
+            inference=True, condition=condition, record_attn=record_attn)
+        model.load_state_dict(_sd_clean, strict=True)
+        return model.eval().to(_device)
+    # A layer 3 trained with --layer3-no-seq has no sequence branch.
+    _use_seq = 'encoder.conv_start_seq.0.weight' in _sd_clean or not any(
+        k.startswith('encoder.res_blocks_epi.') for k in _sd_clean)
     # Check if this is truly a CSharkUniversalModel by looking at state_dict keys
     _is_universal = any('modality_embeddings' in k or 'track_embedders' in k for k in _sd_clean)
     # Infer the latent width (mid_hidden) straight from the weights so callers
@@ -209,7 +233,8 @@ def load_default(model_path, record_attn=False,
                         epi_filter_size=_epi_fs,
                         recon_1d=recon_1d,
                         predict_hic=not no_hic,
-                        predict_1d=False)
+                        predict_1d=False,
+                        use_seq=_use_seq)
         load_checkpoint(model, model_path)
         return model
     except Exception as e:
@@ -229,7 +254,8 @@ def load_default(model_path, record_attn=False,
                         epi_filter_size=_epi_fs,
                         recon_1d=recon_1d,
                         predict_hic=not no_hic,
-                        predict_1d=True)
+                        predict_1d=True,
+                        use_seq=_use_seq)
         load_checkpoint(model, model_path)
         return model
     except Exception as e:
@@ -280,7 +306,8 @@ def get_model(model_name, mid_hidden, num_genomic_features=2, mat_size=256,
               record_attn=False,
               input_track_names=None,
               all_track_names=None,
-              activation_1d=None):
+              activation_1d=None,
+              use_seq=True):
     ModelClass = getattr(corigami_models, model_name)
     if model_name == 'MultiTaskConvTransModel':
         model = ModelClass(num_genomic_features, 
@@ -296,7 +323,8 @@ def get_model(model_name, mid_hidden, num_genomic_features=2, mat_size=256,
                            use_seq_attn=use_seq_attn,
                            target_1d_length=target_1d_length,
                            recon_1d=recon_1d,
-                           record_attn=record_attn)
+                           record_attn=record_attn,
+                           use_seq=use_seq)
     elif model_name == 'MultiTaskConvTransModelOld':
         model = ModelClass(num_genomic_features, 
                            num_target_tracks=num_target_tracks, 
