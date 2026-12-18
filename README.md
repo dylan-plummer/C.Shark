@@ -20,4 +20,4 @@ If you plan on training your own model, instead run:
 uv pip install .[training]
 ```
 
-
+[Layer 2 RAD21 quickstart](examples/layer2_rad21.md) covers track normalization, SLURM training and held-out evaluation.
